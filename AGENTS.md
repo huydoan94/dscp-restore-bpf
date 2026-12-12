@@ -14,7 +14,7 @@ behaviour and task list: [docs/design.md](docs/design.md).
 | Path | Contents |
 | --- | --- |
 | `src/` | BPF program, `bpf_defs.h`, `Makefile` (shared by package and dev builds) |
-| `tests/` | `prog_cases.py` (case generator/checker), `vm-prog-run.sh` (runs on the VM) |
+| `tests/` | `prog_cases.py` (case generator/checker), `vm-prog-run.sh` (runs on the VM), `vm-live.sh` (live test bed on the VM: namespaces, firewall and SQM changes; test VMs only) |
 | `tools/` | `bpf-build.sh` (SDK build), `vm-prog-test.sh` (VM test run) |
 | `build/` | generated output and logs (ignored) |
 

@@ -130,7 +130,7 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | 1 | BPF toolchain | object builds with an SDK's `llvm-bpf` and lists its sections ✔ (x86_64 snapshot and filogic 25.12 SDKs) |
 | 2 | `src/dscp-restore.bpf.c` | compiles with `-O2 -g -target bpf -Wall -Wextra -Werror` ✔ |
 | 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; both Ethernet programs load without verifier complaints ✔ (21/21 on an x86_64 snapshot VM, kernel 6.18; 6.12 load not yet checked) |
-| 4 | Load by hand on the test VM, live traffic through its WAN | map shows marked flows, LAN side sees restored DSCP with and without SQM |
+| 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`, client and peer namespaces) | map shows marked flows, LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM `layer_cake` tins; start order) |
 | 5 | Package (Makefile, init, config, hotplug) | builds in the SDK |
 | 6 | Init and hotplug scripts | exactly two tcx programs after any order of SQM and service start/stop; stop leaves nothing pinned |
 | 7 | L3 variants live (PPPoE or WireGuard WAN on the VM) | same checks as 4 |
