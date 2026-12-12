@@ -1,0 +1,5 @@
+/build/
+/HANDOFF.md
+*.o
+*.o.tmp
+__pycache__/

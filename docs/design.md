@@ -1,0 +1,136 @@
+# dscp-restore: design
+
+An OpenWrt package that gives download packets the DSCP of their connection's
+upload packets, using two tcx eBPF programs and one shared map on the WAN
+device. It works with or without SQM.
+
+## Problem
+
+Many ISPs overwrite DSCP on download traffic (often a blanket CS1). The usual
+OpenWrt fix carries the upload DSCP to the download side through the conntrack
+mark:
+
+| Direction | Usual mechanism | Per-packet cost |
+| --- | --- | --- |
+| Upload | nftables postrouting chain storing DSCP in ct mark bits 0–5 | rule walk per packet |
+| Download | SQM `ingress` qdisc + `ctinfo dscp` action before the IFB redirect | conntrack lookup per packet; only works while SQM runs |
+
+dscp-restore replaces both with a BPF map keyed by the 5-tuple:
+
+```text
+upload   LAN → (SNAT) → wan egress  ── dscp_learn ──▶ map[flow] = DSCP
+download wan ingress ── dscp_restore ── map[reversed flow] ▶ DSCP (miss = 0)
+                     → tc ingress filters (SQM mirred → IFB) → conntrack/de-NAT → LAN
+```
+
+On the WAN device, upload packets are already source-NATed and download packets
+are not yet de-NATed, so both directions see the same tuple.
+
+## Behaviour
+
+1. A download packet gets the DSCP of its connection's last upload packet.
+2. No stored value → DSCP 0 (washes the ISP's blanket marking).
+3. ECN bits are never changed.
+4. Works with SQM stopped: LAN and Wi-Fi see the real marking (CS1 would map to
+   the background WMM queue).
+5. The WAN device name is the only parameter.
+
+## Programs
+
+| Program | Attach | Action |
+| --- | --- | --- |
+| `dscp_learn` | tcx egress, Ethernet WAN | read DSCP; insert when non-zero and absent, update when an entry exists and differs (including back to 0) |
+| `dscp_restore` | tcx ingress, Ethernet WAN | look up the reversed tuple; set DSCP to the stored value, 0 on a miss |
+| `dscp_learn_l3`, `dscp_restore_l3` | same, devices without an Ethernet header (PPPoE `pppoe-wan`, WireGuard, tun) | same; L3 protocol from `skb->protocol` |
+
+The loader picks the variant from `/sys/class/net/<dev>/type` (1 = Ethernet).
+tcx (kernel 6.6+) runs before classic `ingress`/`clsact` filters on the same
+hook, so SQM's redirect sees the restored DSCP and SQM can start or stop at any
+time. Both programs always return `TCX_NEXT`: a bug can leave DSCP wrong but
+cannot drop or redirect traffic.
+
+## Map
+
+`BPF_MAP_TYPE_LRU_HASH`, 4096 entries, pinned by name (`/sys/fs/bpf/dscp_flows`,
+RAM). Value: one `__u8` DSCP. Key (40 bytes, no holes), as the upload packet
+sees the flow:
+
+```c
+struct flow_key {
+    __u8  family;      /* AF_INET or AF_INET6 */
+    __u8  proto;       /* IPPROTO_TCP / IPPROTO_UDP */
+    __u16 pad;
+    __be32 saddr[4];   /* IPv4 in saddr[0], rest zero */
+    __be32 daddr[4];
+    __be16 sport;
+    __be16 dport;
+};
+```
+
+## Packet handling
+
+| Case | Upload (learn) | Download (restore) |
+| --- | --- | --- |
+| IPv4/IPv6 TCP, UDP | learn | restore |
+| one 802.1Q/802.1ad tag inline | skipped | skipped |
+| ICMP, other protocols, IPv4 non-first fragments, IPv6 extension headers | no learn | DSCP 0 |
+| non-IP | untouched | untouched |
+
+- IPv4: IHL-aware; rewrite the top 6 bits of TOS, fix the header checksum with
+  `bpf_l3_csum_replace` on the 16-bit word holding TOS.
+- IPv6: fixed header only; rewrite DSCP bits 6–11 of the first 16-bit word; no
+  checksum.
+- No write when the packet already carries the target DSCP.
+
+## Build
+
+- Package Makefile includes `$(INCLUDE_DIR)/bpf.mk` for the LLVM BPF toolchain
+  (`CONFIG_BPF_TOOLCHAIN_*`), and builds `src/` with the toolchain's own uapi
+  headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF
+  relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf
+  definitions used are in `src/bpf_defs.h`.
+- Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does).
+- Kernel: `CONFIG_BPF_SYSCALL`, `CONFIG_NET_XGRESS` (both `=y` in OpenWrt's
+  generic 6.12 config). No `cls_bpf` / `kmod-sched-bpf`.
+- bpffs: mounted at `/sys/fs/bpf` by base-files `/etc/init.d/boot`.
+
+## Service (to do)
+
+- procd init script `/etc/init.d/dscp-restore`, config `/etc/config/dscp-restore`
+  with `option ifname`. Start, stop and restart idempotent; stop leaves nothing
+  attached or pinned.
+- Re-attach on `net` hotplug `add` of the WAN device (a recreated device loses
+  its tcx attachments; plain ifdown/ifup keeps them).
+- No start-order dependency on SQM. Warn when a `ctinfo` filter is found on the
+  device (it would overwrite the restored DSCP).
+- Loader: `bpftool` (`bpftool net attach tcx_ingress|tcx_egress`, 7.3+) or a
+  small libbpf loader using `bpf_program__attach_tcx`, whichever is smaller.
+- BusyBox ash only; no runtime writes to flash.
+
+## Migrating from a ctinfo setup
+
+Switch SQM to the stock `layer_cake.qos` (or `piece_of_cake.qos`) in the same
+change, and remove the nftables chain that stores DSCP in the ct mark. With
+`ctinfo` still active, it overwrites the restored DSCP with the old mark.
+
+## Risks
+
+| Risk | Effect | Mitigation |
+| --- | --- | --- |
+| Small CPU gain | CAKE's own work is unchanged | measure before/after at the same shaped rate |
+| LRU pressure | evicted flows' replies get DSCP 0 | only marked flows stored; 4096 entries |
+| Stale entries | a reused tuple inherits an old DSCP | low impact; optional timestamp later |
+| GRO/GSO super-packets | one header rewrite for many segments | segments share the header; check tin counters |
+| Something else using ct mark bits 0–5 | nothing writes them any more | check before migrating |
+
+## Tasks
+
+| # | Task | Done when |
+| --- | --- | --- |
+| 1 | BPF toolchain | object builds with an SDK's `llvm-bpf` and lists its sections ✔ (x86_64 snapshot and filogic 25.12 SDKs) |
+| 2 | `src/dscp-restore.bpf.c` | compiles with `-O2 -g -target bpf -Wall -Wextra -Werror` ✔ |
+| 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; both Ethernet programs load without verifier complaints ✔ (21/21 on an x86_64 snapshot VM, kernel 6.18; 6.12 load not yet checked) |
+| 4 | Load by hand on the test VM, live traffic through its WAN | map shows marked flows, LAN side sees restored DSCP with and without SQM |
+| 5 | Package (Makefile, init, config, hotplug) | builds in the SDK |
+| 6 | Init and hotplug scripts | exactly two tcx programs after any order of SQM and service start/stop; stop leaves nothing pinned |
+| 7 | L3 variants live (PPPoE or WireGuard WAN on the VM) | same checks as 4 |
