@@ -18,14 +18,14 @@ OBJ := dscp-restore.o
 LOADER := dscp-restore
 
 BPF_CFLAGS := -target $(BPF_TARGET) -mcpu=v3 -O2 -g \
-	-nostdinc -isystem $(UAPI_INCLUDE) \
+	-nostdinc -Ibpf-include -isystem $(UAPI_INCLUDE) \
 	-Wall -Wextra -Werror
 LOADER_CFLAGS := -std=gnu11 -Wall -Wextra -Werror
 
 all: $(OBJ) $(LOADER)
 
 # -g emits the BTF that describes the map; strip only DWARF.
-$(OBJ): dscp-restore.bpf.c bpf_defs.h dscp_config.h
+$(OBJ): dscp-restore.bpf.c bpf_defs.h dscp_config.h bpf-include/asm/byteorder.h
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@.tmp
 	$(LLVM_STRIP) --strip-debug -o $@ $@.tmp
 	rm -f $@.tmp

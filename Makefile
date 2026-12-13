@@ -31,7 +31,7 @@ endef
 # would make the package ship that build instead of compiling its own.
 define Build/Prepare
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)
-	$(CP) ./src/*.c ./src/*.h ./src/Makefile $(PKG_BUILD_DIR)/
+	$(CP) ./src/*.c ./src/*.h ./src/Makefile ./src/bpf-include $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

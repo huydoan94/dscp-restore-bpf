@@ -73,7 +73,7 @@ struct flow_key {
 
 ## Build
 
-- Package Makefile includes `$(INCLUDE_DIR)/bpf.mk` for the LLVM BPF toolchain (`CONFIG_BPF_TOOLCHAIN_*`), and builds `src/` with the toolchain's own uapi headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf definitions used are in `src/bpf_defs.h`.
+- Package Makefile includes `$(INCLUDE_DIR)/bpf.mk` for the LLVM BPF toolchain (`CONFIG_BPF_TOOLCHAIN_*`), and builds `src/` with the toolchain's own uapi headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf definitions used are in `src/bpf_defs.h`. The toolchain's uapi headers belong to the target CPU, and its `asm/byteorder.h` picks the byte order from CPU macros that clang does not define for BPF (MIPS stops with `#error`, big-endian ARM gets the little-endian bitfield order). `src/bpf-include/asm/byteorder.h` replaces it for the BPF object only and takes the byte order from the compiler: `BPF_TARGET` from `bpf.mk` is `bpfeb` on big-endian targets.
 - Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does); the loader at `/usr/sbin/dscp-restore`, linked against libbpf.
 - Kernel: `CONFIG_BPF_SYSCALL`, `CONFIG_NET_XGRESS` (both `=y` in OpenWrt's generic 6.12 config). No `cls_bpf` / `kmod-sched-bpf`.
 - bpffs: mounted at `/sys/fs/bpf` by base-files `/etc/init.d/boot`.

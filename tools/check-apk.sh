@@ -15,8 +15,12 @@ case $arch in
 x86_64) want='x86-64' order=LSB ;;
 aarch64*) want='ARM aarch64' order=LSB ;;
 arm_*) want='ARM,' order=LSB ;;
+armeb_*) want='ARM,' order=MSB ;;
 i386*) want='Intel 80386' order=LSB ;;
 mipsel* | mips64el*) want='MIPS' order=LSB ;;
+loongarch64*) want='LoongArch' order=LSB ;;
+riscv64*) want='RISC-V' order=LSB ;;
+powerpc*) want='PowerPC' order=MSB ;;
 mips*) want='MIPS' order=MSB ;;
 *) echo "CANNOT CHECK: unknown arch $arch"; exit 1 ;;
 esac
