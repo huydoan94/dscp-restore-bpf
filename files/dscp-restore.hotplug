@@ -18,5 +18,8 @@ check_interface() {
 }
 config_load dscp-restore
 config_foreach check_interface interface
-[ "$match" -eq 1 ] && /etc/init.d/dscp-restore restart
+if [ "$match" -eq 1 ]; then
+	logger -t dscp-restore -p daemon.info "$INTERFACE is up ($DEVICE): restarting"
+	/etc/init.d/dscp-restore restart
+fi
 exit 0

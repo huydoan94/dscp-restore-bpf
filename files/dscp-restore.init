@@ -2,12 +2,35 @@
 # Attaches the dscp-restore BPF programs to the devices of the configured
 # netifd interfaces. One procd instance holds all attachments; stopping it
 # detaches everything.
+#
+# An interface that is not up yet (unknown to netifd at boot, coming up,
+# down, or its device not created yet) is waited for: it is left out, and
+# the iface hotplug script restarts the service when it comes up.
 
 START=50
 USE_PROCD=1
 PROG=/usr/sbin/dscp-restore
 
 DEVICES=""
+
+log_wait() {
+	logger -t dscp-restore -p daemon.info "$*"
+}
+
+# Why a netifd interface has no device: unknown, coming up or down.
+interface_state() {
+	local status
+
+	status=$(ubus call "network.interface.$1" status 2> /dev/null) || {
+		echo "not known to netifd yet (check the name if this stays)"
+		return
+	}
+	if [ "$(echo "$status" | jsonfilter -e '@.pending')" = true ]; then
+		echo "coming up"
+	else
+		echo "down"
+	fi
+}
 
 add_interface() {
 	local section="$1" enabled interface device
@@ -16,9 +39,14 @@ add_interface() {
 	[ "$enabled" -eq 1 ] || return 0
 	config_get interface "$section" interface
 	[ -n "$interface" ] || return 0
-	# No device while the interface is down; the iface hotplug script
-	# restarts the service when it comes up.
-	network_get_device device "$interface" || return 0
+	if ! network_get_device device "$interface" || [ -z "$device" ]; then
+		log_wait "waiting for $interface: $(interface_state "$interface")"
+		return 0
+	fi
+	if [ ! -e "/sys/class/net/$device" ]; then
+		log_wait "waiting for $interface: device $device not present yet"
+		return 0
+	fi
 	case " $DEVICES " in
 	*" $device "*) return 0 ;;
 	esac
@@ -29,15 +57,25 @@ add_interface() {
 	return 0
 }
 
+check_failed() {
+	# The end of libbpf's output holds the error (a verifier log is long).
+	echo "$1" | grep -v '^attached to ' | sed 's/^dscp-restore: //' |
+		tail -n 20 | logger -t dscp-restore -p daemon.err
+	logger -t dscp-restore -p daemon.err "not started: check failed"
+}
+
 start_service() {
-	local max_flows wash_unmatched output
+	local max_flows wash_unmatched output device present gone
 
 	. /lib/functions/network.sh
 	config_load dscp-restore
 	config_get max_flows globals max_flows 4096
 	config_get_bool wash_unmatched globals wash_unmatched 1
 	config_foreach add_interface interface
-	[ -n "$DEVICES" ] || return 0
+	if [ -z "$DEVICES" ]; then
+		log_wait "not started yet: no configured interface is up"
+		return 0
+	fi
 
 	# A permanent failure (bad option, program rejected by the kernel, no
 	# device can be attached) is logged once here, instead of procd
@@ -45,11 +83,32 @@ start_service() {
 	# still respawned.
 	# shellcheck disable=SC2086 # one argument per device
 	if ! output=$("$PROG" -c -n "$max_flows" -w "$wash_unmatched" $DEVICES 2>&1); then
-		# The end of libbpf's output holds the error (a verifier log is long).
-		echo "$output" | grep -v '^attached to ' | sed 's/^dscp-restore: //' |
-			tail -n 20 | logger -t dscp-restore -p daemon.err
-		logger -t dscp-restore -p daemon.err "not started: check failed"
-		return 1
+		# A device removed meanwhile (its interface going down or being
+		# recreated) is waited for like one not up yet; its ifup starts
+		# the service again. The others are checked once more.
+		present="" gone=""
+		for device in $DEVICES; do
+			if [ -e "/sys/class/net/$device" ]; then
+				present="${present:+$present }$device"
+			else
+				gone="${gone:+$gone }$device"
+			fi
+		done
+		if [ -z "$gone" ]; then
+			check_failed "$output"
+			return 1
+		fi
+		log_wait "waiting for $gone: removed while starting"
+		DEVICES=$present
+		if [ -z "$DEVICES" ]; then
+			log_wait "not started yet: no configured interface is up"
+			return 0
+		fi
+		# shellcheck disable=SC2086 # one argument per device
+		if ! output=$("$PROG" -c -n "$max_flows" -w "$wash_unmatched" $DEVICES 2>&1); then
+			check_failed "$output"
+			return 1
+		fi
 	fi
 
 	procd_open_instance

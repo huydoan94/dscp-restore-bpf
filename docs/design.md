@@ -118,7 +118,7 @@ struct flow_key {
 
 ```text
 init script: each enabled section's netifd interface → device (network_get_device:
-             wan, eth0, pppoe-wan …); interfaces that are down are skipped
+             wan, eth0, pppoe-wan …); an interface not up yet is waited for
   → one procd instance: /usr/sbin/dscp-restore -n MAX_FLOWS -w 0|1 DEVICE...
 loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata) → load
   → per device: bpf_program__attach_tcx learn (egress) + restore (ingress) → hold links
@@ -127,6 +127,14 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   (a recreated device, e.g. PPPoE reconnect, loses its tcx links)
 ```
 
+- Waiting for interfaces: an interface without a device is left out and
+  logged as `daemon.info` with the reason: `not known to netifd yet` (boot, or
+  a wrong name), `coming up` (netifd still setting it up, such as PPPoE
+  dialling or DHCP), `down`, or `device <dev> not present yet`. With none up
+  the service starts no instance (`not started yet: no configured interface
+  is up`). Each `ifup` of a configured interface restarts the service, which
+  then attaches to every interface that is up. A device removed between the
+  lookup and the attach is waited for too; the others are started.
 - Config changes apply with `reload` or `reload_config` (procd restarts the
   instance when its arguments change). OpenWrt's `reload_config` only signals
   configs already in its RAM baseline (`/var/run/config.md5`), so the first
@@ -172,3 +180,4 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | 5 | Package: Makefile, loader, init, UCI config, hotplug | ✔ builds with `NO_DEPS=1` for x86_64 (snapshot) and filogic aarch64_cortex-a53 (25.12 tree, libbpf 1.6.2) (11.6 KB apk, 35 KB installed, depends `libbpf1`, `libc`); `apk add` on the VM, configure by UCI, traffic restored, `apk del` leaves nothing running |
 | 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
 | 7 | L3 variants live (PPPoE WAN on the VM: netifd `proto pppoe`, `pppoe-server` in the peer namespace; `tests/vm-live.sh pppoe-on`) | ✔ init resolves the interface to `pppoe-drwan` (type 512), L3 programs attached; EF/0 for IPv4 TCP/UDP and IPv6 TCP; PPPoE reconnect re-attaches; SQM on the PPP device puts EF in Voice. WireGuard/tun (type 65534) use the same programs but are not tested live (no modules on the VM) |
+| 8 | Waiting for interfaces (VM, `build/wait-test/`) | ✔ interface down at start: waits, attaches on ifup, traffic restored; unknown interface name: waits; second WAN without its device: first WAN attached, second on device creation; PPPoE dialling: waits (`coming up`), attaches when the server answers, traffic restored; no errors logged; kernel log clean |
