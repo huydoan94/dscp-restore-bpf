@@ -22,8 +22,8 @@ behaviour and task list: [docs/design.md](docs/design.md).
 
 ## Rules that always hold
 
-- Generic package: no device, ISP or user-specific values in the code or docs.
-  The WAN device name is the only parameter.
+- Generic package: no device, ISP or user-specific values in the code or docs
+  (no example DSCP values from one network). Interfaces are named in UCI.
 - Repository is publishable: no addresses, hosts, names or personal paths in
   tracked files or commit messages. VM addresses and SDK paths come from
   `DSCP_VM` and `OPENWRT_SDK`.

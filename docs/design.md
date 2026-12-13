@@ -6,9 +6,9 @@ device. It works with or without SQM.
 
 ## Problem
 
-Many ISPs overwrite DSCP on download traffic (often a blanket CS1). The usual
-OpenWrt fix carries the upload DSCP to the download side through the conntrack
-mark:
+Many upstream networks overwrite DSCP on download traffic, often with one value
+for everything. The usual OpenWrt fix carries the upload DSCP to the download
+side through the conntrack mark:
 
 | Direction | Usual mechanism | Per-packet cost |
 | --- | --- | --- |
@@ -29,11 +29,12 @@ are not yet de-NATed, so both directions see the same tuple.
 ## Behaviour
 
 1. A download packet gets the DSCP of its connection's last upload packet.
-2. No stored value → DSCP 0 (washes the ISP's blanket marking).
+2. No stored value → DSCP 0 (clears whatever the upstream network set);
+   `wash_unmatched '0'` keeps it instead.
 3. ECN bits are never changed.
-4. Works with SQM stopped: LAN and Wi-Fi see the real marking (CS1 would map to
-   the background WMM queue).
-5. The WAN device name is the only parameter.
+4. Works with SQM stopped: LAN and Wi-Fi see the restored DSCP, not the
+   upstream network's (Wi-Fi maps DSCP to its WMM access categories).
+5. Configured per netifd interface in UCI; no device names.
 
 ## Programs
 
