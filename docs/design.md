@@ -90,6 +90,11 @@ struct flow_key {
   IFB also sees the fragments separately: later fragments go to the tin of
   DSCP 0 (or of the DSCP they arrived with).
 - No write when the packet already carries the target DSCP.
+- Writes go through `bpf_skb_store_bytes` (and `bpf_l3_csum_replace`), not
+  direct packet stores: a direct store makes the verifier prefix the program
+  with an un-clone of every packet (a copy when, for example, a capture is
+  running) that returns `TC_ACT_SHOT` if it fails. The helpers un-clone only
+  when writing and fail without dropping.
 
 ## Build
 

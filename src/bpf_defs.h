@@ -30,6 +30,9 @@ static void *(*bpf_map_lookup_elem)(void *map, const void *key) =
 static long (*bpf_map_update_elem)(void *map, const void *key,
 				   const void *value, __u64 flags) =
 	(void *)BPF_FUNC_map_update_elem;
+static long (*bpf_skb_store_bytes)(struct __sk_buff *skb, __u32 offset,
+				   const void *from, __u32 len, __u64 flags) =
+	(void *)BPF_FUNC_skb_store_bytes;
 static long (*bpf_l3_csum_replace)(struct __sk_buff *skb, __u32 offset,
 				   __u64 from, __u64 to, __u64 size) =
 	(void *)BPF_FUNC_l3_csum_replace;

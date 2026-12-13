@@ -192,6 +192,10 @@ parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
 }
 
 /* Set the packet's DSCP to @dscp, keeping ECN. Only called when it differs. */
+/* Rewrites through helpers, not direct packet stores: a direct store makes
+ * the verifier add a prologue that un-clones every packet the program sees
+ * and drops it (TC_ACT_SHOT) when that fails. The helpers un-clone only
+ * when they write, and fail without dropping. */
 static __always_inline void set_dscp(struct __sk_buff *skb,
 				     const struct packet *pkt, __u8 dscp)
 {
@@ -202,22 +206,29 @@ static __always_inline void set_dscp(struct __sk_buff *skb,
 		__be16 *word0 = data + pkt->l3_off;
 		__u16 v;
 
+		__be16 new_word;
+
 		if ((void *)(word0 + 1) > data_end)
 			return;
 		v = bpf_ntohs(*word0);
 		v = (v & ~IP6_DSCP_MASK) | ((__u16)dscp << IP6_DSCP_SHIFT);
-		*word0 = bpf_htons(v);
+		new_word = bpf_htons(v);
+		bpf_skb_store_bytes(skb, pkt->l3_off, &new_word, sizeof(new_word), 0);
 	} else {
 		struct iphdr *iph = data + pkt->l3_off;
 		__be16 old_word, new_word;
+		__u8 tos;
 
 		if ((void *)(iph + 1) > data_end)
 			return;
+		tos = (dscp << DSCP_SHIFT) | (iph->tos & ECN_MASK);
 		/* The header checksum covers TOS as part of the first 16-bit
 		 * word (version/IHL, TOS). */
 		old_word = *(__be16 *)iph;
-		iph->tos = (dscp << DSCP_SHIFT) | (iph->tos & ECN_MASK);
-		new_word = *(__be16 *)iph;
+		new_word = (old_word & ~bpf_htons(0xff)) | bpf_htons(tos);
+		if (bpf_skb_store_bytes(skb, pkt->l3_off + offsetof(struct iphdr, tos), &tos,
+					sizeof(tos), 0) != 0)
+			return;
 		bpf_l3_csum_replace(skb,
 				    pkt->l3_off + offsetof(struct iphdr, check),
 				    old_word, new_word, sizeof(new_word));
