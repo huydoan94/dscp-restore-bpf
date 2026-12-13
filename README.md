@@ -31,7 +31,9 @@ Tested on an x86_64 OpenWrt snapshot VM. Packages have been built for x86_64 (sn
 
 ## Build
 
-In an OpenWrt SDK or source tree with the `packages` feed (for libbpf) installed, clone this repository into `package/dscp-restore-bpf`:
+Each release has prebuilt packages for every OpenWrt 25.12 architecture, built by GitHub Actions from the 25.12 SDK ([.github/workflows/build.yml](.github/workflows/build.yml)). A change of `PKG_VERSION` or `PKG_RELEASE` on `main`, or a `v*` tag, builds them and publishes the release.
+
+To build it yourself, clone this repository into `package/dscp-restore-bpf` of an OpenWrt SDK or source tree. The SDK ships the BPF toolchain, and libbpf comes from the base feed:
 
 ```sh
 git clone <repository URL> package/dscp-restore-bpf
@@ -43,7 +45,7 @@ The package appears under `bin/packages/<arch>/`. It is an `.apk` on 25.12 and l
 
 ## Install and enable
 
-Copy the package to the router, then run:
+Download the package for your router's architecture from the latest release (`opkg print-architecture` or `apk --print-arch` shows it), or build it, and copy it to the router. Then run:
 
 ```sh
 apk add --allow-untrusted /tmp/dscp-restore-*.apk   # 25.12 and later
