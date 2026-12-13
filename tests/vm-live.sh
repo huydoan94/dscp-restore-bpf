@@ -13,8 +13,15 @@
 #   vm-live.sh install DIR | uninstall | svc ACTION | cfg KEY VALUE | state
 #   vm-live.sh recreate-wan | wan2-add | wan2-del
 #   vm-live.sh pppoe-on | pppoe-off     (WAN becomes pppoe-drwan, and back)
+#   vm-live.sh wg-on | wg-off | wg-recreate      (WAN becomes WireGuard drwg)
+#   vm-live.sh tun-on | tun-off | tun-recreate   (WAN becomes tun drtun, socat)
 #   vm-live.sh flow 4|6 tcp|udp PORT     (download for 3 s, print counters)
+#   vm-live.sh gro-on | gro-off | gro-show   (dwan0 does GRO on MTU-size frames)
 #   [SQMDEV=dev] vm-live.sh sqm-on | sqm-off | sqm-restart | tins
+#
+# wg-on and tun-on move dwan0 to an underlay subnet and put the peer's test
+# addresses on a tunnel over it: WireGuard (netifd proto wireguard), or a tun
+# device that socat carries over UDP. Both devices have no link-layer header.
 #
 # install DIR copies a package's files (dscp-restore, dscp-restore.o and
 # dscp-restore.{init,config,hotplug}) to the paths the package uses.
@@ -25,6 +32,7 @@ C4=198.18.1.2 R4L=198.18.1.1 P4=198.18.2.2 R4W=198.18.2.1
 C6=2001:db8:1::2 R6L=2001:db8:1::1 P6=2001:db8:2::2 R6W=2001:db8:2::1
 PINS=/sys/fs/bpf/dscp-restore
 PPP=pppoe-drwan
+WG=drwg TUN=drtun U4R=198.18.4.1 U4P=198.18.4.2
 # SQM device: dwan0, or pppoe-drwan in PPPoE mode.
 SQMDEV=${SQMDEV:-$WAN}
 CX="ip netns exec $C" PX="ip netns exec $P"
@@ -139,8 +147,12 @@ EOF
 teardown() {
 	detach > /dev/null 2>&1
 	uninstall > /dev/null 2>&1
-	wan2_del > /dev/null 2>&1
-	pppoe_off > /dev/null 2>&1
+	# Subshells: a failed check in these calls fail(), which exits, and teardown
+	# must still finish.
+	(wan2_del) > /dev/null 2>&1
+	(pppoe_off) > /dev/null 2>&1
+	(wg_off) > /dev/null 2>&1
+	(tun_off) > /dev/null 2>&1
 	/usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1
 	/usr/lib/sqm/run.sh stop $PPP > /dev/null 2>&1
 	uci -q delete sqm.$WAN && uci commit sqm
@@ -209,7 +221,7 @@ uninstall() {
 }
 
 state() {
-	for dev in $WAN $WAN2; do
+	for dev in $WAN $WAN2 $PPP $WG $TUN; do
 		[ -e /sys/class/net/$dev ] || continue
 		printf 'tcx %s:' $dev
 		bpftool net show dev $dev |
@@ -329,13 +341,213 @@ EOF
 	echo "pppoe off"
 }
 
+# dwan0 carries a tunnel: drwan and the peer's eth0 move to 198.18.4.0/24, so
+# the test addresses can live on the tunnel.
+underlay_on() {
+	ip -n $P addr flush dev eth0
+	ip -n $P addr add $U4P/24 dev eth0
+	uci -q delete network.drwan.ip6addr
+	uci batch << EOF
+set network.drwan.ipaddr=$U4R/24
+EOF
+	uci commit network
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "underlay drwan did not come up"
+}
+
+underlay_off() {
+	ip -n $P addr flush dev eth0
+	peer_side 2> /dev/null
+	uci -q delete network.drwan.ip6addr
+	uci batch << EOF
+set network.drwan.ipaddr=$R4W/24
+add_list network.drwan.ip6addr=$R6W/64
+EOF
+	uci commit network
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up"
+	fw4 reload > /dev/null 2>&1
+	paths || fail "no path client -> peer"
+}
+
+# Peer end of a tunnel device: test addresses and default routes on it.
+peer_tunnel() {
+	ip -n $P addr add $P4/24 dev "$1"
+	ip -n $P addr add $P6/64 dev "$1" nodad
+	ip -n $P link set "$1" up
+	ip -n $P route replace default dev "$1"
+	ip -n $P -6 route replace default dev "$1"
+}
+
+# Router end: the device joins the wan zone and comes up as netifd interface $1.
+router_tunnel_up() {
+	uci add_list firewall.@zone[1].device="$1"
+	uci commit firewall
+	ubus call network reload
+	ifup "$1"
+	wait_up "$1" || fail "$1 did not come up"
+	fw4 reload > /dev/null 2>&1
+	paths || fail "no path client -> peer over $1"
+}
+
+router_tunnel_down() {
+	ifdown "$1" 2> /dev/null
+	uci -q delete network."$1"
+	uci -q delete network."$1"peer
+	uci commit network
+	uci -q del_list firewall.@zone[1].device="$1"
+	uci commit firewall
+}
+
+wg_on() {
+	underlay_on
+	rkey=$(wg genkey) pkey=$(wg genkey)
+	echo "$pkey" > /tmp/dr-wg-peer.key
+	ip -n $P link add wg0 type wireguard || fail "wireguard device"
+	$PX wg set wg0 private-key /tmp/dr-wg-peer.key listen-port 51820 \
+		peer "$(echo "$rkey" | wg pubkey)" allowed-ips 0.0.0.0/0,::/0 endpoint $U4R:51820 ||
+		fail "wg set"
+	peer_tunnel wg0
+	uci batch << EOF
+set network.$WG=interface
+set network.$WG.proto=wireguard
+set network.$WG.private_key=$rkey
+set network.$WG.listen_port=51820
+add_list network.$WG.addresses=$R4W/24
+add_list network.$WG.addresses=$R6W/64
+set network.${WG}peer=wireguard_$WG
+set network.${WG}peer.public_key=$(echo "$pkey" | wg pubkey)
+set network.${WG}peer.endpoint_host=$U4P
+set network.${WG}peer.endpoint_port=51820
+add_list network.${WG}peer.allowed_ips=0.0.0.0/0
+add_list network.${WG}peer.allowed_ips=::/0
+set network.${WG}peer.route_allowed_ips=0
+set network.${WG}peer.persistent_keepalive=1
+EOF
+	uci commit network
+	router_tunnel_up $WG
+	echo "wg on: $WG type $(cat /sys/class/net/$WG/type)"
+}
+
+wg_off() {
+	uci -q get network.$WG > /dev/null || return 0
+	router_tunnel_down $WG
+	ip -n $P link del wg0 2> /dev/null
+	rm -f /tmp/dr-wg-peer.key
+	underlay_off
+	echo "wg off"
+}
+
+# netifd deletes the WireGuard device on ifdown and creates a new one on ifup.
+wg_recreate() {
+	before=$(cat /sys/class/net/$WG/ifindex)
+	ifdown $WG
+	ifup $WG
+	wait_up $WG || fail "$WG did not come up"
+	paths || fail "no path client -> peer over $WG"
+	echo "wg recreated: ifindex $before -> $(cat /sys/class/net/$WG/ifindex)"
+}
+
+# socat moves packets between the router's tun device and UDP over dwan0.
+tun_start() {
+	socat -b 2048 UDP-DATAGRAM:$U4P:5300,bind=$U4R:5300 \
+		TUN,tun-name=$TUN,iff-no-pi,iff-up < /dev/null > /tmp/dr-socat.log 2>&1 &
+	echo $! > /tmp/dr-socat.pid
+	i=0
+	while [ ! -e /sys/class/net/$TUN ] && [ $i -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -e /sys/class/net/$TUN ] || { cat /tmp/dr-socat.log; fail "socat made no $TUN"; }
+	ip link set $TUN mtu 1400
+}
+
+tun_stop() {
+	[ -f /tmp/dr-socat.pid ] && kill "$(cat /tmp/dr-socat.pid)" 2> /dev/null
+	rm -f /tmp/dr-socat.pid
+	i=0
+	while [ -e /sys/class/net/$TUN ] && [ $i -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+}
+
+tun_on() {
+	underlay_on
+	$PX socat -b 2048 UDP-DATAGRAM:$U4R:5300,bind=$U4P:5300 \
+		TUN,tun-name=prtun,iff-no-pi,iff-up < /dev/null > /tmp/dr-socat-peer.log 2>&1 &
+	echo $! > /tmp/dr-socat-peer.pid
+	i=0
+	while ! ip -n $P link show prtun > /dev/null 2>&1 && [ $i -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	ip -n $P link set prtun mtu 1400 || { cat /tmp/dr-socat-peer.log; fail "socat made no prtun"; }
+	peer_tunnel prtun
+	tun_start
+	uci batch << EOF
+set network.$TUN=interface
+set network.$TUN.proto=static
+set network.$TUN.device=$TUN
+set network.$TUN.ipaddr=$R4W/24
+add_list network.$TUN.ip6addr=$R6W/64
+EOF
+	uci commit network
+	router_tunnel_up $TUN
+	echo "tun on: $TUN type $(cat /sys/class/net/$TUN/type)"
+}
+
+tun_off() {
+	uci -q get network.$TUN > /dev/null || return 0
+	router_tunnel_down $TUN
+	tun_stop
+	[ -f /tmp/dr-socat-peer.pid ] && kill "$(cat /tmp/dr-socat-peer.pid)" 2> /dev/null
+	rm -f /tmp/dr-socat-peer.pid /tmp/dr-socat.log /tmp/dr-socat-peer.log
+	underlay_off
+	echo "tun off"
+}
+
+# The tun device disappears with socat and comes back with a new ifindex.
+tun_recreate() {
+	before=$(cat /sys/class/net/$TUN/ifindex)
+	tun_stop
+	tun_start
+	wait_up $TUN || fail "$TUN did not come up"
+	paths || fail "no path client -> peer over $TUN"
+	echo "tun recreated: ifindex $before -> $(cat /sys/class/net/$TUN/ifindex)"
+}
+
+# As on a real NIC: the peer sends frames of MTU size (no TSO/GSO across the
+# veth) and dwan0 joins them with GRO, so OpenWrt's default fraglist GRO
+# applies to forwarded TCP.
+gro_on() {
+	ip netns exec $P ethtool -K eth0 tso off gso off > /dev/null 2>&1
+	ethtool -K $WAN gro on
+	gro_show
+}
+
+gro_off() {
+	ip netns exec $P ethtool -K eth0 tso on gso on > /dev/null 2>&1
+	ethtool -K $WAN gro off rx-gro-list on
+	gro_show
+}
+
+gro_show() {
+	printf 'gro %s:' "${1:-$WAN}"
+	ethtool -k "${1:-$WAN}" | sed -n 's/^\(generic-receive-offload\|rx-gro-list\): \([a-z]*\).*/ \1=\2/p' |
+		tr -d '\n'
+	echo
+}
+
 flow() {
 	fam=$1 proto=$2 port=$3
 	client_table
 	set -- -c $P4
 	[ "$fam" = 6 ] && set -- -6 -c $P6
 	[ "$proto" = udp ] && set -- "$@" -u -b 20M
-	$CX timeout 20 iperf3 "$@" -p "$port" -R -t 3 > /tmp/dr-iperf-client.log 2>&1 ||
+	$CX iperf3 --connect-timeout 5000 "$@" -p "$port" -R -t 3 > /tmp/dr-iperf-client.log 2>&1 ||
 		{ cat /tmp/dr-iperf-client.log; fail "iperf3 client"; }
 	printf 'flow v%s %s port %s:' "$fam" "$proto" "$port"
 	$CX nft list chain inet dr in |
@@ -392,10 +604,19 @@ wan2-add) wan2_add ;;
 wan2-del) wan2_del ;;
 pppoe-on) pppoe_on ;;
 pppoe-off) pppoe_off ;;
+wg-on) wg_on ;;
+wg-off) wg_off ;;
+wg-recreate) wg_recreate ;;
+tun-on) tun_on ;;
+tun-off) tun_off ;;
+tun-recreate) tun_recreate ;;
 flow) flow "$2" "$3" "$4" ;;
+gro-on) gro_on ;;
+gro-off) gro_off ;;
+gro-show) gro_show "${2:-}" ;;
 sqm-on) sqm_on ;;
 sqm-off) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; echo "sqm off" ;;
 sqm-restart) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; /usr/lib/sqm/run.sh start $SQMDEV > /dev/null 2>&1; echo "sqm restarted" ;;
 tins) tins ;;
-*) sed -n '2,20p' "$0"; exit 2 ;;
+*) sed -n '2,27p' "$0"; exit 2 ;;
 esac
