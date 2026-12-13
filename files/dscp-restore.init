@@ -30,7 +30,7 @@ add_interface() {
 }
 
 start_service() {
-	local max_flows wash_unmatched
+	local max_flows wash_unmatched output
 
 	. /lib/functions/network.sh
 	config_load dscp-restore
@@ -38,6 +38,19 @@ start_service() {
 	config_get_bool wash_unmatched globals wash_unmatched 1
 	config_foreach add_interface interface
 	[ -n "$DEVICES" ] || return 0
+
+	# A permanent failure (bad option, program rejected by the kernel, no
+	# device can be attached) is logged once here, instead of procd
+	# restarting the loader in a loop. A running loader that crashes is
+	# still respawned.
+	# shellcheck disable=SC2086 # one argument per device
+	if ! output=$("$PROG" -c -n "$max_flows" -w "$wash_unmatched" $DEVICES 2>&1); then
+		# The end of libbpf's output holds the error (a verifier log is long).
+		echo "$output" | grep -v '^attached to ' | sed 's/^dscp-restore: //' |
+			tail -n 20 | logger -t dscp-restore -p daemon.err
+		logger -t dscp-restore -p daemon.err "not started: check failed"
+		return 1
+	fi
 
 	procd_open_instance
 	# shellcheck disable=SC2086 # one argument per device

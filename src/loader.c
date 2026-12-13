@@ -5,7 +5,12 @@
  * until SIGTERM or SIGINT. The kernel removes the links when this process
  * exits, so a stop or a crash leaves nothing attached.
  *
- *   dscp-restore [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...
+ * With -c it only checks: the same option checks, load (the verifier) and a
+ * test attach, then it detaches and exits 0 if at least one device attached.
+ * The init script runs this first, so a permanent failure is logged once
+ * instead of procd restarting the loader in a loop.
+ *
+ *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...
  */
 #include <bpf/libbpf.h>
 #include <errno.h>
@@ -33,12 +38,23 @@ struct attachment {
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: dscp-restore [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...\n"
+		"usage: dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...\n"
+		"  -c  check only: load, attach, detach, exit\n"
 		"  -o  BPF object (default " DEFAULT_OBJECT ")\n"
 		"  -n  flow map size, %d-%d (default %d)\n"
 		"  -w  1: unmatched download packets get DSCP 0 (default); 0: kept\n"
 		"  up to %d devices\n",
 		MIN_MAX_FLOWS, MAX_MAX_FLOWS, DSCP_DEFAULT_MAX_FLOWS, MAX_DEVICES);
+}
+
+/* libbpf reports some errors with its own numbers, beyond strerror's. */
+static const char *error_text(int error)
+{
+	static char text[128];
+
+	if (libbpf_strerror(error, text, sizeof(text)) != 0)
+		snprintf(text, sizeof(text), "error %d", error);
+	return text;
 }
 
 static int parse_number(const char *text, long min, long max, long *value)
@@ -104,12 +120,12 @@ static int attach(struct bpf_object *object, struct attachment *attachment)
 	/* The direction comes from each program's section: tcx/egress, tcx/ingress. */
 	attachment->learn = bpf_program__attach_tcx(learn, (int)ifindex, NULL);
 	if (!attachment->learn) {
-		fprintf(stderr, "dscp-restore: attach to %s egress: %s\n", device, strerror(errno));
+		fprintf(stderr, "dscp-restore: attach to %s egress: %s\n", device, error_text(errno));
 		return -1;
 	}
 	attachment->restore = bpf_program__attach_tcx(restore, (int)ifindex, NULL);
 	if (!attachment->restore) {
-		fprintf(stderr, "dscp-restore: attach to %s ingress: %s\n", device, strerror(errno));
+		fprintf(stderr, "dscp-restore: attach to %s ingress: %s\n", device, error_text(errno));
 		bpf_link__destroy(attachment->learn);
 		attachment->learn = NULL;
 		return -1;
@@ -142,26 +158,31 @@ int main(int argc, char **argv)
 	struct attachment attachments[MAX_DEVICES] = { 0 };
 	struct bpf_object *object;
 	struct bpf_map *flows;
+	int check_only = 0;
 	int count, attached = 0;
 	int option, i;
 
 	/* Line-buffered, so procd logs each message as it is printed. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	while ((option = getopt(argc, argv, "o:n:w:")) != -1) {
+	while ((option = getopt(argc, argv, "co:n:w:")) != -1) {
 		switch (option) {
+		case 'c':
+			check_only = 1;
+			break;
 		case 'o':
 			object_path = optarg;
 			break;
 		case 'n':
 			if (parse_number(optarg, MIN_MAX_FLOWS, MAX_MAX_FLOWS, &max_flows) != 0) {
-				usage();
+				fprintf(stderr, "dscp-restore: max_flows '%s' is not %d-%d\n", optarg,
+					MIN_MAX_FLOWS, MAX_MAX_FLOWS);
 				return 2;
 			}
 			break;
 		case 'w':
 			if (parse_number(optarg, 0, 1, &wash_unmatched) != 0) {
-				usage();
+				fprintf(stderr, "dscp-restore: wash_unmatched '%s' is not 0 or 1\n", optarg);
 				return 2;
 			}
 			break;
@@ -178,7 +199,7 @@ int main(int argc, char **argv)
 
 	object = bpf_object__open_file(object_path, NULL);
 	if (!object) {
-		fprintf(stderr, "dscp-restore: open %s: %s\n", object_path, strerror(errno));
+		fprintf(stderr, "dscp-restore: open %s: %s\n", object_path, error_text(errno));
 		return 1;
 	}
 	flows = bpf_object__find_map_by_name(object, DSCP_FLOWS_MAP);
@@ -189,7 +210,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (bpf_object__load(object) != 0) {
-		fprintf(stderr, "dscp-restore: load %s: %s\n", object_path, strerror(errno));
+		fprintf(stderr, "dscp-restore: load %s: %s\n", object_path, error_text(errno));
 		bpf_object__close(object);
 		return 1;
 	}
@@ -204,8 +225,10 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	printf("running (max_flows %ld, wash_unmatched %ld)\n", max_flows, wash_unmatched);
-	wait_for_stop();
+	if (!check_only) {
+		printf("running (max_flows %ld, wash_unmatched %ld)\n", max_flows, wash_unmatched);
+		wait_for_stop();
+	}
 
 	for (i = 0; i < count; i++) {
 		bpf_link__destroy(attachments[i].restore);

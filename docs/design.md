@@ -130,6 +130,11 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   their next upload packet.
 - The init script logs a warning when a `ctinfo` filter is on a device: it
   would overwrite the restored DSCP.
+- Before starting the instance, the init script runs `dscp-restore -c` (option
+  checks, load, test attach and detach). A failure is logged once as
+  `daemon.err` and no instance is created, so a permanent error (bad option,
+  program rejected by the kernel, no device attachable) does not make procd
+  restart the loader in a loop. A running loader that crashes is respawned.
 - Runtime dependency: `libbpf` (pulls `libelf`). No bpftool; it is useful for
   debugging (`bpftool map dump name dscp_flows`, `bpftool net show dev wan`).
 - BusyBox ash only; no runtime writes to flash.
