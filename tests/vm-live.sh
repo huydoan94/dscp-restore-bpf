@@ -147,6 +147,9 @@ teardown() {
 	uci -q del_list firewall.@zone[0].device=$LAN
 	uci -q del_list firewall.@zone[1].device=$WAN
 	uci commit firewall
+	# Deleting a namespace frees its veth peers asynchronously; delete them now.
+	ip link del $LAN 2> /dev/null
+	ip link del $WAN 2> /dev/null
 	ip netns del $C 2> /dev/null
 	ip netns del $P 2> /dev/null
 	ubus call network reload

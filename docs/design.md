@@ -120,8 +120,12 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   (a recreated device, e.g. PPPoE reconnect, loses its tcx links)
 ```
 
-- Config changes apply with `reload` (procd restarts the instance when its
-  arguments change). A restart empties the map; flows are learnt again from
+- Config changes apply with `reload` or `reload_config` (procd restarts the
+  instance when its arguments change). OpenWrt's `reload_config` only signals
+  configs already in its RAM baseline (`/var/run/config.md5`), so the first
+  change after a fresh `apk add` needs `/etc/init.d/dscp-restore restart` (or
+  a second `reload_config`, or a reboot); true of any package installed at
+  runtime. A restart empties the map; flows are learnt again from
   their next upload packet.
 - The init script logs a warning when a `ctinfo` filter is on a device: it
   would overwrite the restored DSCP.
@@ -153,6 +157,6 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | 2 | `src/dscp-restore.bpf.c` | compiles with `-O2 -g -target bpf -Wall -Wextra -Werror` ✔ |
 | 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; programs load without verifier complaints ✔ (21/21, x86_64 snapshot VM, kernel 6.18; 6.12 not yet checked) |
 | 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`) | LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM tins; start order) |
-| 5 | Package: Makefile, loader, init, UCI config, hotplug | files work installed on the VM ✔; **the package build in an SDK is not yet run** (no SDK here has libbpf staged) |
+| 5 | Package: Makefile, loader, init, UCI config, hotplug | ✔ builds with `NO_DEPS=1` for x86_64 and aarch64_cortex-a53 (11.6 KB apk, 35 KB installed, depends `libbpf1`, `libc`); `apk add` on the VM, configure by UCI, traffic restored, `apk del` leaves nothing running |
 | 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
 | 7 | L3 variants live (PPPoE or WireGuard WAN) | same checks as 4; the VM lacks tunnel modules (`ipip`, `wireguard`, `dummy` not supported) |
