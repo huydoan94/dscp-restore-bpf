@@ -1,14 +1,10 @@
 # dscp-restore: design
 
-An OpenWrt package that gives download packets the DSCP of their connection's
-upload packets, using two tcx eBPF programs and one shared map on the WAN
-device. It works with or without SQM.
+An OpenWrt package that gives download packets the DSCP of their connection's upload packets, using two tcx eBPF programs and one shared map on the WAN device. It works with or without SQM.
 
 ## Problem
 
-Many upstream networks overwrite DSCP on download traffic, often with one value
-for everything. The usual OpenWrt fix carries the upload DSCP to the download
-side through the conntrack mark:
+Many upstream networks overwrite DSCP on download traffic, often with one value for everything. The usual OpenWrt fix carries the upload DSCP to the download side through the conntrack mark:
 
 | Direction | Usual mechanism | Per-packet cost |
 | --- | --- | --- |
@@ -23,17 +19,14 @@ download wan ingress ── dscp_restore ── map[reversed flow] ▶ DSCP (mis
                      → tc ingress filters (SQM mirred → IFB) → conntrack/de-NAT → LAN
 ```
 
-On the WAN device, upload packets are already source-NATed and download packets
-are not yet de-NATed, so both directions see the same tuple.
+On the WAN device, upload packets are already source-NATed and download packets are not yet de-NATed, so both directions see the same tuple.
 
 ## Behaviour
 
 1. A download packet gets the DSCP of its connection's last upload packet.
-2. No stored value → DSCP 0 (clears whatever the upstream network set);
-   `wash_unmatched '0'` keeps it instead.
+2. No stored value → DSCP 0 (clears whatever the upstream network set); `wash_unmatched '0'` keeps it instead.
 3. ECN bits are never changed.
-4. Works with SQM stopped: LAN and Wi-Fi see the restored DSCP, not the
-   upstream network's (Wi-Fi maps DSCP to its WMM access categories).
+4. Works with SQM stopped: LAN and Wi-Fi see the restored DSCP, not the upstream network's (Wi-Fi maps DSCP to its WMM access categories).
 5. Configured per netifd interface in UCI; no device names.
 
 ## Programs
@@ -44,19 +37,11 @@ are not yet de-NATed, so both directions see the same tuple.
 | `dscp_restore` | tcx ingress, Ethernet WAN | look up the reversed tuple; set DSCP to the stored value, 0 on a miss |
 | `dscp_learn_l3`, `dscp_restore_l3` | same, devices without an Ethernet header (PPPoE `pppoe-wan`, WireGuard, tun) | same; L3 protocol from `skb->protocol` |
 
-The loader picks the variant per device from `/sys/class/net/<dev>/type`
-(1 = Ethernet, anything else = no link-layer header).
-tcx (kernel 6.6+) runs before classic `ingress`/`clsact` filters on the same
-hook, so SQM's redirect sees the restored DSCP and SQM can start or stop at any
-time. Both programs always return `TCX_NEXT`: a bug can leave DSCP wrong but
-cannot drop or redirect traffic.
+The loader picks the variant per device from `/sys/class/net/<dev>/type` (1 = Ethernet, anything else = no link-layer header). tcx (kernel 6.6+) runs before classic `ingress`/`clsact` filters on the same hook, so SQM's redirect sees the restored DSCP and SQM can start or stop at any time. Both programs always return `TCX_NEXT`: a bug can leave DSCP wrong but cannot drop or redirect traffic.
 
 ## Map
 
-`BPF_MAP_TYPE_LRU_HASH` named `dscp_flows`, `max_flows` entries (default 4096,
-set by the loader before load), not pinned: it lives as long as the loader.
-One map serves every attached device. Value: one `__u8` DSCP. Key (40 bytes, no holes), as the upload packet
-sees the flow:
+`BPF_MAP_TYPE_LRU_HASH` named `dscp_flows`, `max_flows` entries (default 4096, set by the loader before load), not pinned: it lives as long as the loader. One map serves every attached device. Value: one `__u8` DSCP. Key (40 bytes, no holes), as the upload packet sees the flow:
 
 ```c
 struct flow_key {
@@ -80,33 +65,17 @@ struct flow_key {
 | ICMP, other protocols, later fragments, other IPv6 extension headers | no learn | DSCP 0 (kept with `wash_unmatched 0`) |
 | non-IP | untouched | untouched |
 
-- IPv4: IHL-aware; rewrite the top 6 bits of TOS, fix the header checksum with
-  `bpf_l3_csum_replace` on the 16-bit word holding TOS.
-- IPv6: fixed header, plus one fragment header directly after it; rewrite DSCP
-  bits 6–11 of the first 16-bit word; no checksum.
-- Fragments: tcx sees them one by one, before conntrack's defragmentation in
-  prerouting. The packet joined there takes the first fragment's DSCP, so a
-  fragmented download packet reaches the LAN with the restored DSCP. SQM's
-  IFB also sees the fragments separately: later fragments go to the tin of
-  DSCP 0 (or of the DSCP they arrived with).
+- IPv4: IHL-aware; rewrite the top 6 bits of TOS, fix the header checksum with `bpf_l3_csum_replace` on the 16-bit word holding TOS.
+- IPv6: fixed header, plus one fragment header directly after it; rewrite DSCP bits 6–11 of the first 16-bit word; no checksum.
+- Fragments: tcx sees them one by one, before conntrack's defragmentation in prerouting. The packet joined there takes the first fragment's DSCP, so a fragmented download packet reaches the LAN with the restored DSCP. SQM's IFB also sees the fragments separately: later fragments go to the tin of DSCP 0 (or of the DSCP they arrived with).
 - No write when the packet already carries the target DSCP.
-- Writes go through `bpf_skb_store_bytes` (and `bpf_l3_csum_replace`), not
-  direct packet stores: a direct store makes the verifier prefix the program
-  with an un-clone of every packet (a copy when, for example, a capture is
-  running) that returns `TC_ACT_SHOT` if it fails. The helpers un-clone only
-  when writing and fail without dropping.
+- Writes go through `bpf_skb_store_bytes` (and `bpf_l3_csum_replace`), not direct packet stores: a direct store makes the verifier prefix the program with an un-clone of every packet (a copy when, for example, a capture is running) that returns `TC_ACT_SHOT` if it fails. The helpers un-clone only when writing and fail without dropping.
 
 ## Build
 
-- Package Makefile includes `$(INCLUDE_DIR)/bpf.mk` for the LLVM BPF toolchain
-  (`CONFIG_BPF_TOOLCHAIN_*`), and builds `src/` with the toolchain's own uapi
-  headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF
-  relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf
-  definitions used are in `src/bpf_defs.h`.
-- Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does);
-  the loader at `/usr/sbin/dscp-restore`, linked against libbpf.
-- Kernel: `CONFIG_BPF_SYSCALL`, `CONFIG_NET_XGRESS` (both `=y` in OpenWrt's
-  generic 6.12 config). No `cls_bpf` / `kmod-sched-bpf`.
+- Package Makefile includes `$(INCLUDE_DIR)/bpf.mk` for the LLVM BPF toolchain (`CONFIG_BPF_TOOLCHAIN_*`), and builds `src/` with the toolchain's own uapi headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf definitions used are in `src/bpf_defs.h`.
+- Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does); the loader at `/usr/sbin/dscp-restore`, linked against libbpf.
+- Kernel: `CONFIG_BPF_SYSCALL`, `CONFIG_NET_XGRESS` (both `=y` in OpenWrt's generic 6.12 config). No `cls_bpf` / `kmod-sched-bpf`.
 - bpffs: mounted at `/sys/fs/bpf` by base-files `/etc/init.d/boot`.
 
 ## Configuration and service
@@ -135,41 +104,16 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   that was not up before, or a new device name)
 ```
 
-- Waiting for interfaces: an interface without a device is left out and
-  logged as `daemon.info` with the reason: `not known to netifd yet` (boot, or
-  a wrong name), `coming up` (netifd still setting it up, such as PPPoE
-  dialling or DHCP), `down`, or `device <dev> not present yet`. With none up
-  the service starts no instance (`not started yet: no configured interface
-  is up`). Each `ifup` of a configured interface restarts the service, which
-  then attaches to every interface that is up. A device removed between the
-  lookup and the attach is waited for too; the others are started. Once
-  running, the loader itself re-attaches a device that disappears and comes
-  back under the same name.
-- Config changes apply with `reload` or `reload_config` (procd restarts the
-  instance when its arguments change). OpenWrt's `reload_config` only signals
-  configs already in its RAM baseline (`/var/run/config.md5`), so the first
-  change after a fresh `apk add` needs `/etc/init.d/dscp-restore restart` (or
-  a second `reload_config`, or a reboot); true of any package installed at
-  runtime. A restart empties the map; flows are learnt again from
-  their next upload packet.
-- The init script logs a warning when a `ctinfo` filter is on a device: it
-  would overwrite the restored DSCP.
-- Before starting the instance, the init script runs `dscp-restore -c` (option
-  checks, load, test attach and detach). A failure is logged once as
-  `daemon.err` and no instance is created, so a permanent error (bad option,
-  program rejected by the kernel, no device attachable) does not make procd
-  restart the loader in a loop. A running loader that crashes is respawned.
-  The check runs with `wash_unmatched` off, so its restore program, attached
-  for a moment next to a running one, rewrites nothing.
-- Runtime dependency: `libbpf` (pulls `libelf`). No bpftool; it is useful for
-  debugging (`bpftool map dump name dscp_flows`, `bpftool net show dev wan`).
+- Waiting for interfaces: an interface without a device is left out and logged as `daemon.info` with the reason: `not known to netifd yet` (boot, or a wrong name), `coming up` (netifd still setting it up, such as PPPoE dialling or DHCP), `down`, or `device <dev> not present yet`. With none up the service starts no instance (`not started yet: no configured interface is up`). Each `ifup` of a configured interface restarts the service, which then attaches to every interface that is up. A device removed between the lookup and the attach is waited for too; the others are started. Once running, the loader itself re-attaches a device that disappears and comes back under the same name.
+- Config changes apply with `reload` or `reload_config` (procd restarts the instance when its arguments change). OpenWrt's `reload_config` only signals configs already in its RAM baseline (`/var/run/config.md5`), so the first change after a fresh `apk add` needs `/etc/init.d/dscp-restore restart` (or a second `reload_config`, or a reboot); true of any package installed at runtime. A restart empties the map; flows are learnt again from their next upload packet.
+- The init script logs a warning when a `ctinfo` filter is on a device: it would overwrite the restored DSCP.
+- Before starting the instance, the init script runs `dscp-restore -c` (option checks, load, test attach and detach). A failure is logged once as `daemon.err` and no instance is created, so a permanent error (bad option, program rejected by the kernel, no device attachable) does not make procd restart the loader in a loop. A running loader that crashes is respawned. The check runs with `wash_unmatched` off, so its restore program, attached for a moment next to a running one, rewrites nothing.
+- Runtime dependency: `libbpf` (pulls `libelf`). No bpftool; it is useful for debugging (`bpftool map dump name dscp_flows`, `bpftool net show dev wan`).
 - BusyBox ash only; no runtime writes to flash.
 
 ## Migrating from a ctinfo setup
 
-Switch SQM to the stock `layer_cake.qos` (or `piece_of_cake.qos`) in the same
-change, and remove the nftables chain that stores DSCP in the ct mark. With
-`ctinfo` still active, it overwrites the restored DSCP with the old mark.
+Switch SQM to the stock `layer_cake.qos` (or `piece_of_cake.qos`) in the same change, and remove the nftables chain that stores DSCP in the ct mark. With `ctinfo` still active, it overwrites the restored DSCP with the old mark.
 
 ## Risks
 
