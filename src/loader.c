@@ -127,12 +127,6 @@ static int sysfs_number(const char *device, const char *name)
 	return number;
 }
 
-/* ARPHRD_* of the device, or -1. */
-static int device_type(const char *device)
-{
-	return sysfs_number(device, "type");
-}
-
 /* 1 when the device is a VLAN (802.1Q or 802.1ad). */
 static int is_vlan(const char *device)
 {
@@ -191,16 +185,16 @@ static int feature_bit(int fd, const char *device, const char *name)
 }
 
 /*
- * rx-gro-list of the device: 1 on, 0 off, -1 when it cannot be changed or
- * read. With want 0 or 1 it is set to that first; -1 only reads it.
+ * Sets rx-gro-list of the device to want (0 or 1). Returns the state it had:
+ * 1 on, 0 off; -1 when it cannot be read or set.
  */
-static int gro_list(const char *device, int want)
+static int set_gro_list(const char *device, int want)
 {
 	struct ethtool_gfeatures probe = { .cmd = ETHTOOL_GFEATURES, .size = 0 };
 	struct ethtool_gfeatures *get = NULL;
 	struct ethtool_sfeatures *set = NULL;
-	int fd, bit, state = -1;
-	__u32 words, mask;
+	int fd, bit, before = -1;
+	__u32 words, word, mask;
 
 	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 	if (fd < 0)
@@ -211,38 +205,45 @@ static int gro_list(const char *device, int want)
 	if (bit < 0 || ethtool(fd, device, &probe) != 0 || (__u32)bit / 32 >= probe.size)
 		goto out;
 	words = probe.size;
+	word = (__u32)bit / 32;
 	mask = 1U << (bit % 32);
 	get = calloc(1, sizeof(*get) + words * sizeof(get->features[0]));
-	set = calloc(1, sizeof(*set) + words * sizeof(set->features[0]));
-	if (!get || !set)
+	if (!get)
 		goto out;
 	get->cmd = ETHTOOL_GFEATURES;
 	get->size = words;
-	if (ethtool(fd, device, get) != 0 || !(get->features[bit / 32].available & mask))
+	if (ethtool(fd, device, get) != 0 || !(get->features[word].available & mask))
 		goto out;
-	if (want >= 0) {
-		set->cmd = ETHTOOL_SFEATURES;
-		set->size = words;
-		set->features[bit / 32].valid = mask;
-		set->features[bit / 32].requested = want ? mask : 0;
-		if (ethtool(fd, device, set) < 0 || ethtool(fd, device, get) != 0)
-			goto out;
+	before = !!(get->features[word].active & mask);
+	if (before == want)
+		goto out;
+	set = calloc(1, sizeof(*set) + words * sizeof(set->features[0]));
+	if (!set) {
+		before = -1;
+		goto out;
 	}
-	state = !!(get->features[bit / 32].active & mask);
+	set->cmd = ETHTOOL_SFEATURES;
+	set->size = words;
+	set->features[word].valid = mask;
+	set->features[word].requested = want ? mask : 0;
+	/* Read back: the kernel may keep a feature as it was. */
+	if (ethtool(fd, device, set) < 0 || ethtool(fd, device, get) != 0 ||
+	    !!(get->features[word].active & mask) != want)
+		before = -1;
 out:
 	free(set);
 	free(get);
 	close(fd);
-	return state;
+	return before;
 }
 
 /*
  * The device whose GRO joins the attachment's packets, into name: LOWER if
  * given, else the device; then from a VLAN down to its parent, since a VLAN's
- * frames are joined on the parent before the VLAN device sees them. 0, or -1
- * when a device is gone.
+ * frames are joined on the parent before the VLAN device sees them. Returns
+ * its ifindex, or 0 when a device is gone.
  */
-static int gro_device(const struct attachment *attachment, char name[IF_NAMESIZE])
+static unsigned int gro_device(const struct attachment *attachment, char name[IF_NAMESIZE])
 {
 	int depth, iflink;
 
@@ -250,9 +251,9 @@ static int gro_device(const struct attachment *attachment, char name[IF_NAMESIZE
 	for (depth = 0; depth < 4 && is_vlan(name); depth++) {
 		iflink = sysfs_number(name, "iflink");
 		if (iflink <= 0 || !if_indextoname((unsigned int)iflink, name))
-			return -1;
+			return 0;
 	}
-	return if_nametoindex(name) ? 0 : -1;
+	return if_nametoindex(name);
 }
 
 /* With -g: rx-gro-list off for a newly attached device. A device below it
@@ -262,14 +263,13 @@ static void turn_off_gro_list(const struct attachment *attachment)
 {
 	const char *device = attachment->device;
 	char name[IF_NAMESIZE], via[IF_NAMESIZE + 8] = "";
-	unsigned int ifindex;
-	int i, slot = -1, state;
+	unsigned int ifindex = gro_device(attachment, name);
+	int i, slot = -1, before;
 
-	if (gro_device(attachment, name) != 0) {
+	if (!ifindex) {
 		printf("%s: the device below is gone; rx-gro-list not changed\n", device);
 		return;
 	}
-	ifindex = if_nametoindex(name);
 	if (strcmp(name, device) != 0)
 		snprintf(via, sizeof(via), " for %s", device);
 	for (i = 0; i < MAX_DEVICES && slot < 0; i++)
@@ -278,10 +278,10 @@ static void turn_off_gro_list(const struct attachment *attachment)
 	for (i = 0; i < MAX_DEVICES && slot < 0; i++)
 		if (!turned_off[i].name[0])
 			slot = i;
-	state = gro_list(name, -1);
-	if (state == 0)
+	before = slot < 0 ? -1 : set_gro_list(name, 0);
+	if (before == 0)
 		return; /* off already: by this loader, or by the user (left off at exit) */
-	if (state < 0 || slot < 0 || gro_list(name, 0) != 0) {
+	if (before < 0) {
 		printf("%s: rx-gro-list cannot be turned off%s; DSCP is restored only on the "
 		       "first packet of each fraglist GRO batch\n", name, via);
 		return;
@@ -300,7 +300,7 @@ static void restore_gro_list(void)
 		const char *name = turned_off[i].name;
 
 		if (name[0] && if_nametoindex(name) == turned_off[i].ifindex &&
-		    gro_list(name, 1) == 1)
+		    set_gro_list(name, 1) == 0)
 			printf("%s: rx-gro-list turned back on\n", name);
 	}
 }
@@ -332,7 +332,7 @@ static void detach(struct attachment *attachment)
 static int attach(struct bpf_object *object, struct attachment *attachment, unsigned int ifindex)
 {
 	const char *device = attachment->device;
-	int type = device_type(device);
+	int type = sysfs_number(device, "type"); /* ARPHRD_* */
 	int ethernet = type == ARPHRD_ETHER;
 	struct bpf_program *learn, *restore;
 
