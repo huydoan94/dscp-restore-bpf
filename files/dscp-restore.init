@@ -65,12 +65,13 @@ check_failed() {
 }
 
 start_service() {
-	local max_flows wash_unmatched output device present gone
+	local max_flows wash_unmatched disable_gro_list output device present gone
 
 	. /lib/functions/network.sh
 	config_load dscp-restore
 	config_get max_flows globals max_flows 4096
 	config_get_bool wash_unmatched globals wash_unmatched 1
+	config_get_bool disable_gro_list globals disable_gro_list 0
 	config_foreach add_interface interface
 	if [ -z "$DEVICES" ]; then
 		log_wait "not started yet: no configured interface is up"
@@ -113,7 +114,8 @@ start_service() {
 
 	procd_open_instance
 	# shellcheck disable=SC2086 # one argument per device
-	procd_set_param command "$PROG" -n "$max_flows" -w "$wash_unmatched" $DEVICES
+	procd_set_param command "$PROG" -n "$max_flows" -w "$wash_unmatched" \
+		-g "$disable_gro_list" $DEVICES
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1

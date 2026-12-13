@@ -68,6 +68,7 @@ struct flow_key {
 - IPv4: IHL-aware; rewrite the top 6 bits of TOS, fix the header checksum with `bpf_l3_csum_replace` on the 16-bit word holding TOS.
 - IPv6: fixed header, plus one fragment header directly after it; rewrite DSCP bits 6–11 of the first 16-bit word; no checksum.
 - Fragments: tcx sees them one by one, before conntrack's defragmentation in prerouting. The packet joined there takes the first fragment's DSCP, so a fragmented download packet reaches the LAN with the restored DSCP. SQM's IFB also sees the fragments separately: later fragments go to the tin of DSCP 0 (or of the DSCP they arrived with).
+- Fraglist GRO: OpenWrt's `hack-6.12/600-net-enable-fraglist-GRO-by-default.patch` turns `NETIF_F_GRO_FRAGLIST` on for every device. Forwarded TCP (no local socket, `tcp4_check_fraglist_gro`) and UDP then reach tcx as one skb with the other packets on its `frag_list`. The programs rewrite the first packet's header only; `skb_segment_list` later copies just the MAC header from the first packet and fixes addresses and ports for NAT, so every other packet keeps the DSCP it arrived with. No BPF helper reaches `frag_list` packets. With `disable_gro_list '1'` (`-g 1`) the loader turns `rx-gro-list` off (`ETHTOOL_SFEATURES`) on each device it attaches, including a recreated one, and back on at exit for the devices (same ifindex) where it turned it off; one it found off stays off. Ordinary GRO stays on: its segments copy the first packet's IP header, restored DSCP included. The check run (`-c`) leaves devices alone.
 - No write when the packet already carries the target DSCP.
 - Writes go through `bpf_skb_store_bytes` (and `bpf_l3_csum_replace`), not direct packet stores: a direct store makes the verifier prefix the program with an un-clone of every packet (a copy when, for example, a capture is running) that returns `TC_ACT_SHOT` if it fails. The helpers un-clone only when writing and fail without dropping.
 
@@ -85,6 +86,7 @@ struct flow_key {
   config globals 'globals'
     option max_flows '4096'       # 64-65536
     option wash_unmatched '1'     # 1: unmatched downloads get DSCP 0; 0: keep theirs
+    option disable_gro_list '0'   # 1: rx-gro-list off on attached devices while running
   config interface 'wan'          # one section per WAN
     option enabled '0'            # shipped disabled
     option interface 'wan'        # netifd interface name
@@ -93,7 +95,7 @@ struct flow_key {
 ```text
 init script: each enabled section's netifd interface → device (network_get_device:
              wan, eth0, pppoe-wan …); an interface not up yet is waited for
-  → one procd instance: /usr/sbin/dscp-restore -n MAX_FLOWS -w 0|1 DEVICE...
+  → one procd instance: /usr/sbin/dscp-restore -n MAX_FLOWS -w 0|1 -g 0|1 DEVICE...
 loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata) → load
   → per device: bpf_program__attach_tcx learn (egress) + restore (ingress) → hold links
   → rtnetlink link changes: a device gone, back or recreated under the same name
@@ -122,7 +124,7 @@ Switch SQM to the stock `layer_cake.qos` (or `piece_of_cake.qos`) in the same ch
 | Small CPU gain | CAKE's own work is unchanged | measure before/after at the same shaped rate |
 | LRU pressure | evicted flows' replies get DSCP 0 | only marked flows stored; 4096 entries |
 | Stale entries | a reused tuple inherits an old DSCP | low impact; optional timestamp later |
-| GRO/GSO super-packets | one header rewrite for many segments | segments share the header; check tin counters |
+| GRO/GSO super-packets | ordinary GRO: one header rewrite for many segments; fraglist GRO (OpenWrt default): only the first packet restored | ordinary GRO segments share the header; `disable_gro_list '1'` turns fraglist GRO off on the WAN devices |
 | Something else using ct mark bits 0–5 | nothing writes them any more | check before migrating |
 
 ## Tasks
@@ -135,6 +137,7 @@ Switch SQM to the stock `layer_cake.qos` (or `piece_of_cake.qos`) in the same ch
 | 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`) | LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM tins; start order) |
 | 5 | Package: Makefile, loader, init, UCI config, hotplug | ✔ builds with `NO_DEPS=1` for x86_64 (snapshot) and filogic aarch64_cortex-a53 (25.12 tree, libbpf 1.6.2) (11.6 KB apk, 35 KB installed, depends `libbpf1`, `libc`); `apk add` on the VM, configure by UCI, traffic restored, `apk del` leaves nothing running |
 | 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
-| 7 | L3 variants live (PPPoE WAN on the VM: netifd `proto pppoe`, `pppoe-server` in the peer namespace; `tests/vm-live.sh pppoe-on`) | ✔ init resolves the interface to `pppoe-drwan` (type 512), L3 programs attached; EF/0 for IPv4 TCP/UDP and IPv6 TCP; PPPoE reconnect re-attaches; SQM on the PPP device puts EF in Voice. WireGuard/tun (type 65534) use the same programs but are not tested live (no modules on the VM) |
+| 7 | L3 variants live (PPPoE WAN on the VM: netifd `proto pppoe`, `pppoe-server` in the peer namespace; `tests/vm-live.sh pppoe-on`) | ✔ init resolves the interface to `pppoe-drwan` (type 512), L3 programs attached; EF/0 for IPv4 TCP/UDP and IPv6 TCP; PPPoE reconnect re-attaches; SQM on the PPP device puts EF in Voice. WireGuard and tun (type 65534): see task 10 |
 | 8 | Waiting for interfaces (VM, `build/wait-test/`) | ✔ interface down at start: waits, attaches on ifup, traffic restored; unknown interface name: waits; second WAN without its device: first WAN attached, second on device creation; PPPoE dialling: waits (`coming up`), attaches when the server answers, traffic restored; no errors logged; kernel log clean |
 | 9 | Re-attach without restart (rtnetlink in the loader; hotplug `reload`) | ✔ on the VM (`build/relink-test/`): ifup with nothing changed keeps the loader; WAN veth recreated and PPPoE reconnect (new ifindex) re-attached by the same loader, flow map kept, traffic restored; second WAN coming up restarts it with both devices; 15 checks during a download: no packet rewritten to 0; kernel log clean |
+| 10 | tun, WireGuard and fraglist GRO (VM on OpenWrt 25.12.6, kernel 6.12.112; `build/tun-wg-test/`, `build/gro-list-test/`) | ✔ 28/28 program cases on 6.12; tun (socat): 100 % restored, re-attach after recreation; WireGuard and an Ethernet WAN doing GRO on MTU-size frames: with fraglist GRO on only the first packet of each batch restored (about 1/3 and 6 %); `disable_gro_list '1'`: 100 %, re-applied after device recreation, restored at stop, left alone when already off and by the check run; on the VM rx-gro-list off cost no extra CPU at 300 Mbit/s |

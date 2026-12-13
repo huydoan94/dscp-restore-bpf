@@ -16,12 +16,21 @@
  * wash_unmatched off: its restore program, briefly attached next to a
  * running one, then rewrites nothing.
  *
- *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...
+ * With -g 1 it turns off fraglist GRO (rx-gro-list) on each device it
+ * attaches to, and turns it back on at exit where it was the one to turn it
+ * off. Fraglist GRO joins forwarded packets into a list behind the first; the
+ * programs see only the first packet's header, and splitting the list again
+ * gives the others back their own, so they keep the DSCP they arrived with.
+ * OpenWrt turns fraglist GRO on for every device.
+ *
+ *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE...
  */
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <linux/ethtool.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <poll.h>
@@ -29,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -46,16 +56,22 @@ struct attachment {
 	int reported_missing;
 	struct bpf_link *learn;
 	struct bpf_link *restore;
+	/* ifindex whose rx-gro-list this loader turned off; 0 for none */
+	unsigned int gro_list_ifindex;
 };
+
+/* -g: turn off rx-gro-list on attached devices */
+static int disable_gro_list;
 
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...\n"
+		"usage: dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE...\n"
 		"  -c  check only: load, attach, detach, exit\n"
 		"  -o  BPF object (default " DEFAULT_OBJECT ")\n"
 		"  -n  flow map size, %d-%d (default %d)\n"
 		"  -w  1: unmatched download packets get DSCP 0 (default); 0: kept\n"
+		"  -g  1: turn off rx-gro-list on attached devices; 0: leave it (default)\n"
 		"  up to %d devices\n",
 		MIN_MAX_FLOWS, MAX_MAX_FLOWS, DSCP_DEFAULT_MAX_FLOWS, MAX_DEVICES);
 }
@@ -94,6 +110,120 @@ static int device_type(const char *device)
 		type = -1;
 	fclose(file);
 	return type;
+}
+
+/* One SIOCETHTOOL request for the device. */
+static int ethtool(int fd, const char *device, void *request)
+{
+	struct ifreq ifr = { 0 };
+
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", device);
+	ifr.ifr_data = request;
+	return ioctl(fd, SIOCETHTOOL, &ifr);
+}
+
+/* Bit of the named feature in the kernel's feature words, or -1. */
+static int feature_bit(int fd, const char *device, const char *name)
+{
+	union {
+		struct ethtool_sset_info info;
+		char space[sizeof(struct ethtool_sset_info) + sizeof(__u32)];
+	} sset = { .info = { .cmd = ETHTOOL_GSSET_INFO, .sset_mask = 1ULL << ETH_SS_FEATURES } };
+	struct ethtool_gstrings *strings;
+	__u32 i, count;
+	int bit = -1;
+
+	if (ethtool(fd, device, &sset) != 0 || !(sset.info.sset_mask & (1ULL << ETH_SS_FEATURES)))
+		return -1;
+	count = sset.info.data[0];
+	strings = calloc(1, sizeof(*strings) + (size_t)count * ETH_GSTRING_LEN);
+	if (!strings)
+		return -1;
+	strings->cmd = ETHTOOL_GSTRINGS;
+	strings->string_set = ETH_SS_FEATURES;
+	strings->len = count;
+	if (ethtool(fd, device, strings) == 0)
+		for (i = 0; i < strings->len && bit < 0; i++)
+			if (strncmp((char *)strings->data + i * ETH_GSTRING_LEN, name,
+				    ETH_GSTRING_LEN) == 0)
+				bit = (int)i;
+	free(strings);
+	return bit;
+}
+
+/*
+ * rx-gro-list of the device: 1 on, 0 off, -1 when it cannot be changed or
+ * read. With want 0 or 1 it is set to that first; -1 only reads it.
+ */
+static int gro_list(const char *device, int want)
+{
+	struct ethtool_gfeatures probe = { .cmd = ETHTOOL_GFEATURES, .size = 0 };
+	struct ethtool_gfeatures *get = NULL;
+	struct ethtool_sfeatures *set = NULL;
+	int fd, bit, state = -1;
+	__u32 words, mask;
+
+	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return -1;
+	bit = feature_bit(fd, device, "rx-gro-list");
+	/* The kernel answers with its number of feature words; SFEATURES
+	 * needs exactly that many. */
+	if (bit < 0 || ethtool(fd, device, &probe) != 0 || (__u32)bit / 32 >= probe.size)
+		goto out;
+	words = probe.size;
+	mask = 1U << (bit % 32);
+	get = calloc(1, sizeof(*get) + words * sizeof(get->features[0]));
+	set = calloc(1, sizeof(*set) + words * sizeof(set->features[0]));
+	if (!get || !set)
+		goto out;
+	get->cmd = ETHTOOL_GFEATURES;
+	get->size = words;
+	if (ethtool(fd, device, get) != 0 || !(get->features[bit / 32].available & mask))
+		goto out;
+	if (want >= 0) {
+		set->cmd = ETHTOOL_SFEATURES;
+		set->size = words;
+		set->features[bit / 32].valid = mask;
+		set->features[bit / 32].requested = want ? mask : 0;
+		if (ethtool(fd, device, set) < 0 || ethtool(fd, device, get) != 0)
+			goto out;
+	}
+	state = !!(get->features[bit / 32].active & mask);
+out:
+	free(set);
+	free(get);
+	close(fd);
+	return state;
+}
+
+/* With -g: rx-gro-list off on a newly attached device. */
+static void turn_off_gro_list(struct attachment *attachment)
+{
+	const char *device = attachment->device;
+	int before = gro_list(device, -1);
+
+	if (before == 0)
+		return;
+	if (before < 0 || gro_list(device, 0) != 0) {
+		printf("%s: rx-gro-list cannot be turned off; DSCP is restored only on the "
+		       "first packet of each fraglist GRO batch\n", device);
+		return;
+	}
+	attachment->gro_list_ifindex = attachment->ifindex;
+	printf("%s: rx-gro-list turned off\n", device);
+}
+
+/* At exit: back on where this loader turned it off, if the device is the same. */
+static void restore_gro_list(struct attachment *attachment)
+{
+	const char *device = attachment->device;
+
+	if (!attachment->gro_list_ifindex || if_nametoindex(device) != attachment->gro_list_ifindex)
+		return;
+	if (gro_list(device, 1) == 1)
+		printf("%s: rx-gro-list turned back on\n", device);
+	attachment->gro_list_ifindex = 0;
 }
 
 static int set_config(struct bpf_object *object, unsigned char wash_unmatched)
@@ -151,6 +281,9 @@ static int attach(struct bpf_object *object, struct attachment *attachment, unsi
 	attachment->ifindex = ifindex;
 	printf("attached to %s (%s)\n", device,
 		ethernet ? "ethernet" : "no link-layer header");
+	attachment->gro_list_ifindex = 0;
+	if (disable_gro_list)
+		turn_off_gro_list(attachment);
 	return 0;
 }
 
@@ -267,13 +400,14 @@ int main(int argc, char **argv)
 	struct bpf_object *object;
 	struct bpf_map *flows;
 	int check_only = 0;
+	long value;
 	int count, attached, netlink = -1;
 	int option, i;
 
 	/* Line-buffered, so procd logs each message as it is printed. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	while ((option = getopt(argc, argv, "co:n:w:")) != -1) {
+	while ((option = getopt(argc, argv, "co:n:w:g:")) != -1) {
 		switch (option) {
 		case 'c':
 			check_only = 1;
@@ -294,11 +428,22 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			break;
+		case 'g':
+			if (parse_number(optarg, 0, 1, &value) != 0) {
+				fprintf(stderr, "dscp-restore: disable_gro_list '%s' is not 0 or 1\n",
+					optarg);
+				return 2;
+			}
+			disable_gro_list = (int)value;
+			break;
 		default:
 			usage();
 			return 2;
 		}
 	}
+	/* The check attaches only for a moment: it leaves devices alone. */
+	if (check_only)
+		disable_gro_list = 0;
 	count = argc - optind;
 	if (count < 1 || count > MAX_DEVICES) {
 		usage();
@@ -341,13 +486,16 @@ int main(int argc, char **argv)
 	}
 
 	if (!check_only) {
-		printf("running (max_flows %ld, wash_unmatched %ld)\n", max_flows, wash_unmatched);
+		printf("running (max_flows %ld, wash_unmatched %ld, disable_gro_list %d)\n",
+		       max_flows, wash_unmatched, disable_gro_list);
 		follow_links(object, attachments, count, netlink);
 		close(netlink);
 	}
 
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count; i++) {
 		detach(&attachments[i]);
+		restore_gro_list(&attachments[i]);
+	}
 	bpf_object__close(object);
 	return 0;
 }
