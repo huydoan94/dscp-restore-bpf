@@ -122,9 +122,12 @@ init script: each enabled section's netifd interface → device (network_get_dev
   → one procd instance: /usr/sbin/dscp-restore -n MAX_FLOWS -w 0|1 DEVICE...
 loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata) → load
   → per device: bpf_program__attach_tcx learn (egress) + restore (ingress) → hold links
+  → rtnetlink link changes: a device gone, back or recreated under the same name
+    (e.g. PPPoE reconnect) is attached again; the flow map is kept
   → SIGTERM: destroy links and exit; a crash also drops them (procd respawns)
-/etc/hotplug.d/iface/50-dscp-restore: ifup of a configured interface → restart
-  (a recreated device, e.g. PPPoE reconnect, loses its tcx links)
+/etc/hotplug.d/iface/50-dscp-restore: ifup of a configured interface → reload
+  (procd restarts the loader only when its device list changed: an interface
+  that was not up before, or a new device name)
 ```
 
 - Waiting for interfaces: an interface without a device is left out and
@@ -134,7 +137,9 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   the service starts no instance (`not started yet: no configured interface
   is up`). Each `ifup` of a configured interface restarts the service, which
   then attaches to every interface that is up. A device removed between the
-  lookup and the attach is waited for too; the others are started.
+  lookup and the attach is waited for too; the others are started. Once
+  running, the loader itself re-attaches a device that disappears and comes
+  back under the same name.
 - Config changes apply with `reload` or `reload_config` (procd restarts the
   instance when its arguments change). OpenWrt's `reload_config` only signals
   configs already in its RAM baseline (`/var/run/config.md5`), so the first
@@ -149,6 +154,8 @@ loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata)
   `daemon.err` and no instance is created, so a permanent error (bad option,
   program rejected by the kernel, no device attachable) does not make procd
   restart the loader in a loop. A running loader that crashes is respawned.
+  The check runs with `wash_unmatched` off, so its restore program, attached
+  for a moment next to a running one, rewrites nothing.
 - Runtime dependency: `libbpf` (pulls `libelf`). No bpftool; it is useful for
   debugging (`bpftool map dump name dscp_flows`, `bpftool net show dev wan`).
 - BusyBox ash only; no runtime writes to flash.
@@ -181,3 +188,4 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
 | 7 | L3 variants live (PPPoE WAN on the VM: netifd `proto pppoe`, `pppoe-server` in the peer namespace; `tests/vm-live.sh pppoe-on`) | ✔ init resolves the interface to `pppoe-drwan` (type 512), L3 programs attached; EF/0 for IPv4 TCP/UDP and IPv6 TCP; PPPoE reconnect re-attaches; SQM on the PPP device puts EF in Voice. WireGuard/tun (type 65534) use the same programs but are not tested live (no modules on the VM) |
 | 8 | Waiting for interfaces (VM, `build/wait-test/`) | ✔ interface down at start: waits, attaches on ifup, traffic restored; unknown interface name: waits; second WAN without its device: first WAN attached, second on device creation; PPPoE dialling: waits (`coming up`), attaches when the server answers, traffic restored; no errors logged; kernel log clean |
+| 9 | Re-attach without restart (rtnetlink in the loader; hotplug `reload`) | ✔ on the VM (`build/relink-test/`): ifup with nothing changed keeps the loader; WAN veth recreated and PPPoE reconnect (new ifindex) re-attached by the same loader, flow map kept, traffic restored; second WAN coming up restarts it with both devices; 15 checks during a download: no packet rewritten to 0; kernel log clean |

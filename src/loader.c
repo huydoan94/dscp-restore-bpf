@@ -5,21 +5,32 @@
  * until SIGTERM or SIGINT. The kernel removes the links when this process
  * exits, so a stop or a crash leaves nothing attached.
  *
+ * It follows the kernel's link changes (rtnetlink): a device that is missing,
+ * removed or recreated under the same name (a PPPoE reconnect) is attached
+ * again when it appears, keeping the flow map.
+ *
  * With -c it only checks: the same option checks, load (the verifier) and a
  * test attach, then it detaches and exits 0 if at least one device attached.
  * The init script runs this first, so a permanent failure is logged once
- * instead of procd restarting the loader in a loop.
+ * instead of procd restarting the loader in a loop. The check runs with
+ * wash_unmatched off: its restore program, briefly attached next to a
+ * running one, then rewrites nothing.
  *
  *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] DEVICE...
  */
 #include <bpf/libbpf.h>
 #include <errno.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <net/if_arp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "dscp_config.h"
@@ -31,6 +42,8 @@
 
 struct attachment {
 	const char *device;
+	unsigned int ifindex; /* attached ifindex; 0 when not attached */
+	int reported_missing;
 	struct bpf_link *learn;
 	struct bpf_link *restore;
 };
@@ -99,18 +112,23 @@ static int set_config(struct bpf_object *object, unsigned char wash_unmatched)
 	return 0;
 }
 
-static int attach(struct bpf_object *object, struct attachment *attachment)
+static void detach(struct attachment *attachment)
+{
+	bpf_link__destroy(attachment->restore);
+	bpf_link__destroy(attachment->learn);
+	attachment->restore = attachment->learn = NULL;
+	attachment->ifindex = 0;
+}
+
+static int attach(struct bpf_object *object, struct attachment *attachment, unsigned int ifindex)
 {
 	const char *device = attachment->device;
-	unsigned int ifindex = if_nametoindex(device);
 	int type = device_type(device);
 	int ethernet = type == ARPHRD_ETHER;
 	struct bpf_program *learn, *restore;
 
-	if (!ifindex || type < 0) {
-		fprintf(stderr, "dscp-restore: no device %s\n", device);
-		return -1;
-	}
+	if (type < 0)
+		return -1; /* removed again meanwhile; the next link change retries */
 	learn = bpf_object__find_program_by_name(object, ethernet ? "dscp_learn" : "dscp_learn_l3");
 	restore = bpf_object__find_program_by_name(object, ethernet ? "dscp_restore" : "dscp_restore_l3");
 	if (!learn || !restore) {
@@ -130,24 +148,114 @@ static int attach(struct bpf_object *object, struct attachment *attachment)
 		attachment->learn = NULL;
 		return -1;
 	}
+	attachment->ifindex = ifindex;
 	printf("attached to %s (%s)\n", device,
 		ethernet ? "ethernet" : "no link-layer header");
 	return 0;
 }
 
-/* Blocks until SIGTERM or SIGINT; SIGHUP is ignored. */
-static void wait_for_stop(void)
+/* Brings each device's attachment in line with the kernel: attach a device
+ * that appeared or was recreated (new ifindex), drop the links of one that
+ * is gone. Returns the number of devices attached. */
+static int synchronize(struct bpf_object *object, struct attachment *attachments, int count)
+{
+	int i, attached = 0;
+
+	for (i = 0; i < count; i++) {
+		struct attachment *attachment = &attachments[i];
+		unsigned int ifindex = if_nametoindex(attachment->device);
+
+		if (!ifindex) {
+			if (attachment->ifindex || !attachment->reported_missing)
+				printf("%s: no such device; attached when it appears\n",
+				       attachment->device);
+			attachment->reported_missing = 1;
+			detach(attachment);
+			continue;
+		}
+		attachment->reported_missing = 0;
+		if (ifindex != attachment->ifindex) {
+			detach(attachment);
+			attach(object, attachment, ifindex);
+		}
+		if (attachment->ifindex)
+			attached++;
+	}
+	return attached;
+}
+
+/* Link notifications only; any of them triggers a synchronize. */
+static int open_rtnetlink(void)
+{
+	struct sockaddr_nl address = { .nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK };
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+
+	if (fd < 0)
+		return -1;
+	if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Reads every pending notification. Returns 0 when drained; an overrun
+ * (ENOBUFS) also counts as drained, since a synchronize follows anyway. */
+static int drain(int fd)
+{
+	char buffer[8192];
+
+	for (;;) {
+		ssize_t length = recv(fd, buffer, sizeof(buffer), 0);
+
+		if (length >= 0)
+			continue;
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)
+			return 0;
+		if (errno != EINTR)
+			return -1;
+	}
+}
+
+/* Follows link changes until SIGTERM or SIGINT; SIGHUP is ignored. */
+static int follow_links(struct bpf_object *object, struct attachment *attachments, int count,
+			int netlink)
 {
 	sigset_t stop_signals;
-	int signal_number;
+	struct pollfd fds[2];
+	int signals;
 
 	signal(SIGHUP, SIG_IGN);
 	sigemptyset(&stop_signals);
 	sigaddset(&stop_signals, SIGTERM);
 	sigaddset(&stop_signals, SIGINT);
 	sigprocmask(SIG_BLOCK, &stop_signals, NULL);
-	while (sigwait(&stop_signals, &signal_number) != 0)
-		;
+	signals = signalfd(-1, &stop_signals, SFD_CLOEXEC);
+	if (signals < 0) {
+		fprintf(stderr, "dscp-restore: signalfd: %s\n", strerror(errno));
+		return -1;
+	}
+	fds[0] = (struct pollfd){ .fd = netlink, .events = POLLIN };
+	fds[1] = (struct pollfd){ .fd = signals, .events = POLLIN };
+	for (;;) {
+		if (poll(fds, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "dscp-restore: poll: %s\n", strerror(errno));
+			break;
+		}
+		if (fds[1].revents)
+			break;
+		if (fds[0].revents) {
+			if (drain(netlink) != 0) {
+				fprintf(stderr, "dscp-restore: rtnetlink: %s\n", strerror(errno));
+				break;
+			}
+			synchronize(object, attachments, count);
+		}
+	}
+	close(signals);
+	return 0;
 }
 
 int main(int argc, char **argv)
@@ -159,7 +267,7 @@ int main(int argc, char **argv)
 	struct bpf_object *object;
 	struct bpf_map *flows;
 	int check_only = 0;
-	int count, attached = 0;
+	int count, attached, netlink = -1;
 	int option, i;
 
 	/* Line-buffered, so procd logs each message as it is printed. */
@@ -204,7 +312,7 @@ int main(int argc, char **argv)
 	}
 	flows = bpf_object__find_map_by_name(object, DSCP_FLOWS_MAP);
 	if (!flows || bpf_map__set_max_entries(flows, (unsigned int)max_flows) != 0 ||
-	    set_config(object, (unsigned char)wash_unmatched) != 0) {
+	    set_config(object, check_only ? 0 : (unsigned char)wash_unmatched) != 0) {
 		fprintf(stderr, "dscp-restore: %s does not match this loader\n", object_path);
 		bpf_object__close(object);
 		return 1;
@@ -215,25 +323,31 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	for (i = 0; i < count; i++) {
+	for (i = 0; i < count; i++)
 		attachments[i].device = argv[optind + i];
-		if (attach(object, &attachments[i]) == 0)
-			attached++;
+	/* Subscribed before the first scan, so no change in between is missed. */
+	if (!check_only) {
+		netlink = open_rtnetlink();
+		if (netlink < 0) {
+			fprintf(stderr, "dscp-restore: rtnetlink: %s\n", strerror(errno));
+			bpf_object__close(object);
+			return 1;
+		}
 	}
-	if (attached == 0) {
+	attached = synchronize(object, attachments, count);
+	if (check_only && attached == 0) {
 		bpf_object__close(object);
 		return 1;
 	}
 
 	if (!check_only) {
 		printf("running (max_flows %ld, wash_unmatched %ld)\n", max_flows, wash_unmatched);
-		wait_for_stop();
+		follow_links(object, attachments, count, netlink);
+		close(netlink);
 	}
 
-	for (i = 0; i < count; i++) {
-		bpf_link__destroy(attachments[i].restore);
-		bpf_link__destroy(attachments[i].learn);
-	}
+	for (i = 0; i < count; i++)
+		detach(&attachments[i]);
 	bpf_object__close(object);
 	return 0;
 }

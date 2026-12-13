@@ -1,6 +1,8 @@
 #!/bin/sh
-# A configured interface came up: its device may be new (PPPoE reconnect,
-# DHCP on a recreated device), so attach again.
+# A configured interface came up: reload, so the service includes it or
+# follows a new device name. procd restarts the loader only when its device
+# list changed; a device recreated under the same name (PPPoE reconnect) is
+# attached again by the loader itself.
 
 [ "$ACTION" = ifup ] || exit 0
 /etc/init.d/dscp-restore enabled || exit 0
@@ -19,7 +21,7 @@ check_interface() {
 config_load dscp-restore
 config_foreach check_interface interface
 if [ "$match" -eq 1 ]; then
-	logger -t dscp-restore -p daemon.info "$INTERFACE is up ($DEVICE): restarting"
-	/etc/init.d/dscp-restore restart
+	logger -t dscp-restore -p daemon.info "$INTERFACE is up ($DEVICE)"
+	/etc/init.d/dscp-restore reload
 fi
 exit 0
