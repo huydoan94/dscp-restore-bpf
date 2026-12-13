@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+# Attaches the dscp-restore BPF programs to the devices of the configured
+# netifd interfaces. One procd instance holds all attachments; stopping it
+# detaches everything.
+
+START=50
+USE_PROCD=1
+PROG=/usr/sbin/dscp-restore
+
+DEVICES=""
+
+add_interface() {
+	local section="$1" enabled interface device
+
+	config_get_bool enabled "$section" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+	config_get interface "$section" interface
+	[ -n "$interface" ] || return 0
+	# No device while the interface is down; the iface hotplug script
+	# restarts the service when it comes up.
+	network_get_device device "$interface" || return 0
+	case " $DEVICES " in
+	*" $device "*) return 0 ;;
+	esac
+	DEVICES="${DEVICES:+$DEVICES }$device"
+	# SQM's layer_cake_ct.qos (ctinfo) would overwrite the restored DSCP.
+	tc filter show dev "$device" parent ffff: 2> /dev/null | grep -q ctinfo &&
+		logger -t dscp-restore "warning: ctinfo filter on $device overrides dscp-restore"
+	return 0
+}
+
+start_service() {
+	local max_flows wash_unmatched
+
+	. /lib/functions/network.sh
+	config_load dscp-restore
+	config_get max_flows globals max_flows 4096
+	config_get_bool wash_unmatched globals wash_unmatched 1
+	config_foreach add_interface interface
+	[ -n "$DEVICES" ] || return 0
+
+	procd_open_instance
+	# shellcheck disable=SC2086 # one argument per device
+	procd_set_param command "$PROG" -n "$max_flows" -w "$wash_unmatched" $DEVICES
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger dscp-restore
+}

@@ -17,9 +17,6 @@
 #define __uint(name, val) int (*name)[val]
 #define __type(name, val) typeof(val) *name
 
-/* libbpf: pin the map at <pin root>/<map name> (default /sys/fs/bpf). */
-#define LIBBPF_PIN_BY_NAME 1
-
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define bpf_htons(x) ((__be16)__builtin_bswap16(x))
 #define bpf_ntohs(x) __builtin_bswap16((__u16)(x))

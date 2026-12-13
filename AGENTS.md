@@ -13,9 +13,11 @@ behaviour and task list: [docs/design.md](docs/design.md).
 
 | Path | Contents |
 | --- | --- |
-| `src/` | BPF program, `bpf_defs.h`, `Makefile` (shared by package and dev builds) |
+| `Makefile` | OpenWrt package definition |
+| `src/` | BPF program, `loader.c`, shared `dscp_config.h`, `Makefile` (package and dev builds) |
+| `files/` | init script, default UCI config, iface hotplug script |
 | `tests/` | `prog_cases.py` (case generator/checker), `vm-prog-run.sh` (runs on the VM), `vm-live.sh` (live test bed on the VM: namespaces, firewall and SQM changes; test VMs only) |
-| `tools/` | `bpf-build.sh` (SDK build), `vm-prog-test.sh` (VM test run) |
+| `tools/` | `build.sh` (object and loader with an SDK or built tree), `vm-prog-test.sh` (VM test run) |
 | `build/` | generated output and logs (ignored) |
 
 ## Rules that always hold
@@ -26,6 +28,8 @@ behaviour and task list: [docs/design.md](docs/design.md).
   tracked files or commit messages. VM addresses and SDK paths come from
   `DSCP_VM` and `OPENWRT_SDK`.
 - Both programs always return `TCX_NEXT`; never drop or redirect.
+- Configuration is UCI (`/etc/config/dscp-restore`); netifd interface names,
+  not devices. The loader holds the tcx links; nothing is pinned.
 - No BTF/CO-RE/`vmlinux.h`; builds against the toolchain uapi headers only.
 - Scripts that run on the router are BusyBox ash; nothing written to flash at
   runtime.
@@ -35,12 +39,14 @@ behaviour and task list: [docs/design.md](docs/design.md).
 ## Build and test
 
 ```sh
-OPENWRT_SDK=<sdk> sh tools/bpf-build.sh      # src/dscp-restore.o
+OPENWRT_SDK=<sdk or tree> ARCH=<arch> sh tools/build.sh   # object + loader
 DSCP_VM=root@<vm> sh tools/vm-prog-test.sh   # BPF_PROG_TEST_RUN cases on the VM
 ```
 
-The VM needs `bpftool`. The test refuses to run while `/sys/fs/bpf/dscp_flows`
-exists (a running service) and removes everything it pinned.
+`build.sh` needs libbpf staged for ARCH. The VM test needs `bpftool` there and
+refuses to run while a `dscp_flows` map exists (a running service).
+`tests/vm-live.sh` is the live test bed (network namespaces, netifd, firewall,
+SQM, installed service); run it only on a test VM.
 
 ## Test VM
 

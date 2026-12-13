@@ -8,8 +8,9 @@
  * directions see the same 5-tuple:
  *
  *   upload   -> dscp_learn   (tcx egress)  : remember DSCP per flow
- *   download -> dscp_restore (tcx ingress) : write the remembered DSCP back,
- *                                            0 when nothing is remembered
+ *   download -> dscp_restore (tcx ingress) : write the remembered DSCP back;
+ *                                            0 when nothing is remembered,
+ *                                            unless wash_unmatched is off
  *
  * tcx runs before any classic tc filter on the same hook, so SQM's ingress
  * redirect to its IFB sees the restored value. Neither program drops or
@@ -25,8 +26,7 @@
 #include <linux/ipv6.h>
 
 #include "bpf_defs.h"
-
-#define MAP_ENTRIES 4096
+#include "dscp_config.h"
 
 #define IP_FRAG_OFFSET_MASK 0x1fff
 /* Ethernet + one VLAN tag + the largest IPv4 header (60 bytes). */
@@ -60,11 +60,12 @@ struct vlan_hdr {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, MAP_ENTRIES);
+	__uint(max_entries, DSCP_DEFAULT_MAX_FLOWS); /* loader: max_flows */
 	__type(key, struct flow_key);
 	__type(value, __u8);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } dscp_flows SEC(".maps");
+
+const volatile struct dscp_config config = { .wash_unmatched = 1 };
 
 struct packet {
 	struct flow_key key;
@@ -241,6 +242,10 @@ static __always_inline int restore(struct __sk_buff *skb, int has_eth)
 		stored = bpf_map_lookup_elem(&dscp_flows, &rkey);
 		if (stored)
 			target = *stored;
+		else if (!config.wash_unmatched)
+			return TCX_NEXT;
+	} else if (!config.wash_unmatched) {
+		return TCX_NEXT;
 	}
 
 	if (pkt.dscp != target)

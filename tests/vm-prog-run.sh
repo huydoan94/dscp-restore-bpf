@@ -2,20 +2,20 @@
 # Runs on the test VM (BusyBox ash, root): loads dscp-restore.o, runs the
 # steps in steps.txt with BPF_PROG_TEST_RUN through bpftool, writes results.
 #   vm-prog-run.sh OBJ CASEDIR RESULTDIR
-# Map state carries over between steps. Everything it pins is removed on exit.
+# Map state carries over between steps. The programs are pinned (which keeps
+# the map alive) and unpinned on exit.
 set -u
 
 obj=$1 cases=$2 res=$3
 pins=/sys/fs/bpf/dscp-restore-test
-map=/sys/fs/bpf/dscp_flows
 
 cleanup() {
 	rm -rf "$pins"
-	rm -f "$map"
 }
 
-if [ -e "$map" ] || [ -e "$pins" ]; then
-	echo "refusing: $map or $pins exists (service running?)" >&2
+# The map is found by name, so only one may exist.
+if bpftool map show name dscp_flows > /dev/null 2>&1 || [ -e "$pins" ]; then
+	echo "refusing: a dscp_flows map or $pins exists (service running?)" >&2
 	exit 2
 fi
 trap cleanup EXIT INT TERM
@@ -37,7 +37,7 @@ while read -r op n prog file; do
 			> "$res/$n.ret"
 		;;
 	dump)
-		bpftool -j map dump pinned "$map" > "$res/$n.json" 2>&1
+		bpftool -j map dump name dscp_flows > "$res/$n.json" 2>&1
 		;;
 	esac
 done < "$cases/steps.txt"

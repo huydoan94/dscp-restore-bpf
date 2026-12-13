@@ -1,26 +1,63 @@
 #!/bin/sh
 # Live test bed on a disposable OpenWrt test VM (BusyBox ash, root). Never run
-# it on a real router: it changes the firewall and SQM configuration.
+# it on a real router: it changes the network, firewall and SQM configuration.
 #
-#   ns dr-client --veth-- dlan0 [lan zone]  router  dwan0 [wan zone, masq] --veth-- ns dr-peer
+#   ns dr-client --veth-- dlan0 [lan zone]  router  dwan0 [netifd drwan, wan zone] --veth-- ns dr-peer
 #
 # The client marks its port-5201 traffic EF and counts the DSCP it receives;
 # the peer runs iperf3 servers and sets every packet it sends to CS1, as an
 # ISP that overwrites DSCP would.
 #
 #   vm-live.sh setup | teardown
-#   vm-live.sh attach OBJ | detach | show
+#   vm-live.sh attach OBJ | detach | show          (by hand, with bpftool)
+#   vm-live.sh install DIR | uninstall | svc ACTION | cfg KEY VALUE | state
+#   vm-live.sh recreate-wan | wan2-add | wan2-del
 #   vm-live.sh flow 4|6 tcp|udp PORT     (download for 3 s, print counters)
 #   vm-live.sh sqm-on | sqm-off | sqm-restart | tins
+#
+# install DIR copies a package's files (dscp-restore, dscp-restore.o and
+# dscp-restore.{init,config,hotplug}) to the paths the package uses.
 set -u
 
-C=dr-client P=dr-peer LAN=dlan0 WAN=dwan0
+C=dr-client P=dr-peer LAN=dlan0 WAN=dwan0 WAN2=dwan1
 C4=198.18.1.2 R4L=198.18.1.1 P4=198.18.2.2 R4W=198.18.2.1
 C6=2001:db8:1::2 R6L=2001:db8:1::1 P6=2001:db8:2::2 R6W=2001:db8:2::1
-PINS=/sys/fs/bpf/dscp-restore MAP=/sys/fs/bpf/dscp_flows
+PINS=/sys/fs/bpf/dscp-restore
 CX="ip netns exec $C" PX="ip netns exec $P"
 
 fail() { echo "FAIL: $*"; exit 1; }
+
+# Up to 15 s for a netifd interface to be up.
+wait_up() {
+	i=0
+	while [ $i -lt 15 ]; do
+		ubus call network.interface."$1" status 2> /dev/null | grep -q '"up": true' && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# Up to 15 s for IPv4 and IPv6 paths client -> peer (IPv6 waits for DAD).
+paths() {
+	i=0
+	while [ $i -lt 15 ]; do
+		$CX ping -c 1 -W 1 $P4 > /dev/null 2>&1 &&
+			$CX ping6 -c 1 -W 1 $P6 > /dev/null 2>&1 && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+peer_side() {
+	ip -n $P link set lo up
+	ip -n $P link set eth0 up
+	ip -n $P addr add $P4/24 dev eth0
+	ip -n $P addr add $P6/64 dev eth0 nodad
+	ip -n $P route add default via $R4W
+	ip -n $P -6 route add default via $R6W
+}
 
 client_table() {
 	$CX nft delete table inet dr 2> /dev/null
@@ -52,22 +89,27 @@ setup() {
 	ip link add $WAN type veth peer name eth0 netns $P
 	ip addr add $R4L/24 dev $LAN
 	ip addr add $R6L/64 dev $LAN nodad
-	ip addr add $R4W/24 dev $WAN
-	ip addr add $R6W/64 dev $WAN nodad
 	ip link set $LAN up
 	ip link set $WAN up
-	for ns in $C $P; do
-		ip -n $ns link set lo up
-		ip -n $ns link set eth0 up
-	done
+	ip -n $C link set lo up
+	ip -n $C link set eth0 up
 	ip -n $C addr add $C4/24 dev eth0
 	ip -n $C addr add $C6/64 dev eth0 nodad
 	ip -n $C route add default via $R4L
 	ip -n $C -6 route add default via $R6L
-	ip -n $P addr add $P4/24 dev eth0
-	ip -n $P addr add $P6/64 dev eth0 nodad
-	ip -n $P route add default via $R4W
-	ip -n $P -6 route add default via $R6W
+	peer_side
+
+	uci batch << EOF
+set network.drwan=interface
+set network.drwan.proto=static
+set network.drwan.device=$WAN
+set network.drwan.ipaddr=$R4W/24
+add_list network.drwan.ip6addr=$R6W/64
+EOF
+	uci commit network
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up"
 
 	uci add_list firewall.@zone[0].device=$LAN
 	uci add_list firewall.@zone[1].device=$WAN
@@ -86,25 +128,28 @@ EOF
 	for port in 5201 5202; do
 		$PX iperf3 -s -D -p $port -I /tmp/dr-iperf-$port.pid || fail "iperf3"
 	done
-	sleep 1
-	$CX ping -c 1 -W 2 $P4 > /dev/null || fail "no IPv4 path client -> peer"
-	$CX ping6 -c 1 -W 2 $P6 > /dev/null || fail "no IPv6 path client -> peer"
+	paths || fail "no path client -> peer"
 	echo "setup ok"
 }
 
 teardown() {
-	detach 2> /dev/null
+	detach > /dev/null 2>&1
+	uninstall > /dev/null 2>&1
+	wan2_del > /dev/null 2>&1
 	/usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1
 	uci -q delete sqm.$WAN && uci commit sqm
 	for port in 5201 5202; do
 		[ -f /tmp/dr-iperf-$port.pid ] && kill "$(cat /tmp/dr-iperf-$port.pid)" 2> /dev/null
 		rm -f /tmp/dr-iperf-$port.pid
 	done
+	ifdown drwan 2> /dev/null
+	uci -q delete network.drwan && uci commit network
 	uci -q del_list firewall.@zone[0].device=$LAN
 	uci -q del_list firewall.@zone[1].device=$WAN
 	uci commit firewall
 	ip netns del $C 2> /dev/null
 	ip netns del $P 2> /dev/null
+	ubus call network reload
 	fw4 reload > /dev/null 2>&1
 	echo "teardown ok"
 }
@@ -120,7 +165,6 @@ detach() {
 	bpftool net detach tcx_egress dev $WAN
 	bpftool net detach tcx_ingress dev $WAN
 	rm -rf $PINS
-	rm -f $MAP
 	echo "detached"
 }
 
@@ -130,7 +174,80 @@ show() {
 	echo "--- tc filter show dev $WAN parent ffff:"
 	tc filter show dev $WAN parent ffff: 2> /dev/null
 	echo "--- map"
-	if [ -e $MAP ]; then bpftool map dump pinned $MAP; else echo "(no map pinned)"; fi
+	bpftool map dump name dscp_flows 2> /dev/null || echo "(no map)"
+}
+
+install() {
+	d=$1
+	mkdir -p /lib/bpf
+	cp "$d/dscp-restore" /usr/sbin/dscp-restore
+	cp "$d/dscp-restore.o" /lib/bpf/dscp-restore.o
+	cp "$d/dscp-restore.init" /etc/init.d/dscp-restore
+	cp "$d/dscp-restore.config" /etc/config/dscp-restore
+	cp "$d/dscp-restore.hotplug" /etc/hotplug.d/iface/50-dscp-restore
+	chmod 755 /usr/sbin/dscp-restore /etc/init.d/dscp-restore
+	/etc/init.d/dscp-restore enable
+	echo "installed"
+}
+
+uninstall() {
+	/etc/init.d/dscp-restore stop 2> /dev/null
+	/etc/init.d/dscp-restore disable 2> /dev/null
+	rm -f /usr/sbin/dscp-restore /lib/bpf/dscp-restore.o /etc/init.d/dscp-restore \
+		/etc/config/dscp-restore /etc/hotplug.d/iface/50-dscp-restore
+	rmdir /lib/bpf 2> /dev/null
+	echo "uninstalled"
+}
+
+state() {
+	for dev in $WAN $WAN2; do
+		[ -e /sys/class/net/$dev ] || continue
+		printf 'tcx %s:' $dev
+		bpftool net show dev $dev |
+			sed -n 's/.*tcx\/\([a-z]*\) \([a-z_0-9]*\) .*/ \1=\2/p' | tr -d '\n'
+		echo
+	done
+	echo "loader pid: $(pidof dscp-restore || echo none)"
+	echo "dscp progs loaded: $(bpftool prog show | grep -c ' name dscp_')"
+	echo "map: $(bpftool map show name dscp_flows 2> /dev/null | grep -o 'max_entries [0-9]*' || echo none)"
+	echo "map entries: $(bpftool map dump name dscp_flows 2> /dev/null | grep -c '"value"')"
+}
+
+recreate_wan() {
+	# The device disappears and comes back, as on a PPPoE reconnect.
+	ip link del $WAN
+	ip link add $WAN type veth peer name eth0 netns $P
+	peer_side
+	ip link set $WAN up
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up"
+	paths || fail "no path client -> peer"
+	echo "wan recreated"
+}
+
+wan2_add() {
+	ip link add $WAN2 type veth peer name ${WAN2}p
+	ip link set ${WAN2}p up
+	ip link set $WAN2 up
+	uci batch << EOF
+set network.drwan2=interface
+set network.drwan2.proto=static
+set network.drwan2.device=$WAN2
+set network.drwan2.ipaddr=198.18.3.1/24
+EOF
+	uci commit network
+	ubus call network reload
+	ifup drwan2
+	wait_up drwan2 || fail "drwan2 did not come up"
+	echo "wan2 added"
+}
+
+wan2_del() {
+	ifdown drwan2 2> /dev/null
+	uci -q delete network.drwan2 && uci commit network
+	ip link del $WAN2 2> /dev/null
+	ubus call network reload
+	echo "wan2 deleted"
 }
 
 flow() {
@@ -186,10 +303,18 @@ teardown) teardown ;;
 attach) attach "$2" ;;
 detach) detach ;;
 show) show ;;
+install) install "$2" ;;
+uninstall) uninstall ;;
+svc) /etc/init.d/dscp-restore "$2"; echo "svc $2: $?" ;;
+cfg) uci set dscp-restore."$2"="$3" && uci commit dscp-restore && echo "cfg $2=$3" ;;
+state) state ;;
+recreate-wan) recreate_wan ;;
+wan2-add) wan2_add ;;
+wan2-del) wan2_del ;;
 flow) flow "$2" "$3" "$4" ;;
 sqm-on) sqm_on ;;
 sqm-off) /usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1; echo "sqm off" ;;
 sqm-restart) /usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1; /usr/lib/sqm/run.sh start $WAN > /dev/null 2>&1; echo "sqm restarted" ;;
 tins) tins ;;
-*) sed -n '2,15p' "$0"; exit 2 ;;
+*) sed -n '2,19p' "$0"; exit 2 ;;
 esac

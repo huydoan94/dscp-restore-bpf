@@ -43,7 +43,8 @@ are not yet de-NATed, so both directions see the same tuple.
 | `dscp_restore` | tcx ingress, Ethernet WAN | look up the reversed tuple; set DSCP to the stored value, 0 on a miss |
 | `dscp_learn_l3`, `dscp_restore_l3` | same, devices without an Ethernet header (PPPoE `pppoe-wan`, WireGuard, tun) | same; L3 protocol from `skb->protocol` |
 
-The loader picks the variant from `/sys/class/net/<dev>/type` (1 = Ethernet).
+The loader picks the variant per device from `/sys/class/net/<dev>/type`
+(1 = Ethernet, anything else = no link-layer header).
 tcx (kernel 6.6+) runs before classic `ingress`/`clsact` filters on the same
 hook, so SQM's redirect sees the restored DSCP and SQM can start or stop at any
 time. Both programs always return `TCX_NEXT`: a bug can leave DSCP wrong but
@@ -51,8 +52,9 @@ cannot drop or redirect traffic.
 
 ## Map
 
-`BPF_MAP_TYPE_LRU_HASH`, 4096 entries, pinned by name (`/sys/fs/bpf/dscp_flows`,
-RAM). Value: one `__u8` DSCP. Key (40 bytes, no holes), as the upload packet
+`BPF_MAP_TYPE_LRU_HASH` named `dscp_flows`, `max_flows` entries (default 4096,
+set by the loader before load), not pinned: it lives as long as the loader.
+One map serves every attached device. Value: one `__u8` DSCP. Key (40 bytes, no holes), as the upload packet
 sees the flow:
 
 ```c
@@ -89,22 +91,42 @@ struct flow_key {
   headers. Unlike qosify it needs no `bpf-headers` (kernel source): no BTF
   relocation, CO-RE or `vmlinux.h`; direct packet access only. The few libbpf
   definitions used are in `src/bpf_defs.h`.
-- Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does).
+- Object ships at `/lib/bpf/dscp-restore.o` (read-only image, as qosify does);
+  the loader at `/usr/sbin/dscp-restore`, linked against libbpf.
 - Kernel: `CONFIG_BPF_SYSCALL`, `CONFIG_NET_XGRESS` (both `=y` in OpenWrt's
   generic 6.12 config). No `cls_bpf` / `kmod-sched-bpf`.
 - bpffs: mounted at `/sys/fs/bpf` by base-files `/etc/init.d/boot`.
 
-## Service (to do)
+## Configuration and service
 
-- procd init script `/etc/init.d/dscp-restore`, config `/etc/config/dscp-restore`
-  with `option ifname`. Start, stop and restart idempotent; stop leaves nothing
-  attached or pinned.
-- Re-attach on `net` hotplug `add` of the WAN device (a recreated device loses
-  its tcx attachments; plain ifdown/ifup keeps them).
-- No start-order dependency on SQM. Warn when a `ctinfo` filter is found on the
-  device (it would overwrite the restored DSCP).
-- Loader: `bpftool` (`bpftool net attach tcx_ingress|tcx_egress`, 7.3+) or a
-  small libbpf loader using `bpf_program__attach_tcx`, whichever is smaller.
+```text
+/etc/config/dscp-restore
+  config globals 'globals'
+    option max_flows '4096'       # 64-65536
+    option wash_unmatched '1'     # 1: unmatched downloads get DSCP 0; 0: keep theirs
+  config interface 'wan'          # one section per WAN
+    option enabled '0'            # shipped disabled
+    option interface 'wan'        # netifd interface name
+```
+
+```text
+init script: each enabled section's netifd interface → device (network_get_device:
+             wan, eth0, pppoe-wan …); interfaces that are down are skipped
+  → one procd instance: /usr/sbin/dscp-restore -n MAX_FLOWS -w 0|1 DEVICE...
+loader: open /lib/bpf/dscp-restore.o → set max_flows, wash_unmatched (.rodata) → load
+  → per device: bpf_program__attach_tcx learn (egress) + restore (ingress) → hold links
+  → SIGTERM: destroy links and exit; a crash also drops them (procd respawns)
+/etc/hotplug.d/iface/50-dscp-restore: ifup of a configured interface → restart
+  (a recreated device, e.g. PPPoE reconnect, loses its tcx links)
+```
+
+- Config changes apply with `reload` (procd restarts the instance when its
+  arguments change). A restart empties the map; flows are learnt again from
+  their next upload packet.
+- The init script logs a warning when a `ctinfo` filter is on a device: it
+  would overwrite the restored DSCP.
+- Runtime dependency: `libbpf` (pulls `libelf`). No bpftool; it is useful for
+  debugging (`bpftool map dump name dscp_flows`, `bpftool net show dev wan`).
 - BusyBox ash only; no runtime writes to flash.
 
 ## Migrating from a ctinfo setup
@@ -129,8 +151,8 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | --- | --- | --- |
 | 1 | BPF toolchain | object builds with an SDK's `llvm-bpf` and lists its sections ✔ (x86_64 snapshot and filogic 25.12 SDKs) |
 | 2 | `src/dscp-restore.bpf.c` | compiles with `-O2 -g -target bpf -Wall -Wextra -Werror` ✔ |
-| 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; both Ethernet programs load without verifier complaints ✔ (21/21 on an x86_64 snapshot VM, kernel 6.18; 6.12 load not yet checked) |
-| 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`, client and peer namespaces) | map shows marked flows, LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM `layer_cake` tins; start order) |
-| 5 | Package (Makefile, init, config, hotplug) | builds in the SDK |
-| 6 | Init and hotplug scripts | exactly two tcx programs after any order of SQM and service start/stop; stop leaves nothing pinned |
-| 7 | L3 variants live (PPPoE or WireGuard WAN on the VM) | same checks as 4 |
+| 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; programs load without verifier complaints ✔ (21/21, x86_64 snapshot VM, kernel 6.18; 6.12 not yet checked) |
+| 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`) | LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM tins; start order) |
+| 5 | Package: Makefile, loader, init, UCI config, hotplug | files work installed on the VM ✔; **the package build in an SDK is not yet run** (no SDK here has libbpf staged) |
+| 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
+| 7 | L3 variants live (PPPoE or WireGuard WAN) | same checks as 4; the VM lacks tunnel modules (`ipip`, `wireguard`, `dummy` not supported) |
