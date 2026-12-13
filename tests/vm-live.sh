@@ -13,6 +13,7 @@
 #   vm-live.sh install DIR | uninstall | svc ACTION | cfg KEY VALUE | state
 #   vm-live.sh recreate-wan | wan2-add | wan2-del
 #   vm-live.sh pppoe-on | pppoe-off     (WAN becomes pppoe-drwan, and back)
+#   vm-live.sh ppp-ip6                  (IPv6 test addresses again after a reconnect)
 #   vm-live.sh vlan-on | vlan-off       (drwan on VLAN 10 of dwan0: dwan0.10;
 #                                        before pppoe-on for PPPoE over a VLAN)
 #   vm-live.sh wg-on | wg-off | wg-recreate      (WAN becomes WireGuard drwg)
@@ -639,6 +640,7 @@ wan2-add) wan2_add ;;
 wan2-del) wan2_del ;;
 pppoe-on) pppoe_on ;;
 pppoe-off) pppoe_off ;;
+ppp-ip6) ppp_ip6; paths || fail "no path client -> peer over PPPoE"; echo "ppp ip6 on" ;;
 vlan-on) vlan_on ;;
 vlan-off) vlan_off ;;
 wg-on) wg_on ;;
@@ -655,5 +657,5 @@ sqm-on) sqm_on ;;
 sqm-off) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; echo "sqm off" ;;
 sqm-restart) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; /usr/lib/sqm/run.sh start $SQMDEV > /dev/null 2>&1; echo "sqm restarted" ;;
 tins) tins ;;
-*) sed -n '2,32p' "$0"; exit 2 ;;
+*) sed -n '2,33p' "$0"; exit 2 ;;
 esac
