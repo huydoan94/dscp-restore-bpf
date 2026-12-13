@@ -157,6 +157,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
+      # docs/releases/<tag>.md, when it exists, is the release text.
+      - name: Find the release notes
+        id: notes
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          notes="docs/releases/$TAG.md"
+          if [ -f "$notes" ]; then
+            echo "Release notes: $notes"
+            echo "path=$notes" >> "$GITHUB_OUTPUT"
+          else
+            echo "No $notes: the release gets no text."
+          fi
+
       - name: Download all built packages
         uses: actions/download-artifact@v4
         with:
@@ -174,5 +191,6 @@ jobs:
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          body_path: ${{ steps.notes.outputs.path }}
           files: dist/*
           fail_on_unmatched_files: true
