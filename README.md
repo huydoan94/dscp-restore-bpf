@@ -77,7 +77,7 @@ config globals 'globals'
 	option max_flows '4096'       # flow map size, 64-65536
 	option wash_unmatched '1'     # 1: download packets of unknown flows get DSCP 0
 	                              # 0: they keep the DSCP they arrived with
-	option disable_gro_list '0'   # 1: turn off fraglist GRO on the WAN devices while attached
+	option disable_gro_list '0'   # 1: turn off fraglist GRO where the WAN's packets are joined
 
 config interface 'wan'            # one section per WAN
 	option enabled '0'            # shipped disabled
@@ -86,7 +86,7 @@ config interface 'wan'            # one section per WAN
 
 - Add one `interface` section for each WAN. All of them share one flow map.
 - Apply changes with `/etc/init.d/dscp-restore reload`. A restart empties the flow map, and flows are learnt again from their next upload packet.
-- **Fraglist GRO:** OpenWrt turns fraglist GRO (`rx-gro-list`) on for every device. With it on, the kernel joins forwarded download packets into a list behind the first one, the programs see only the first packet's header, and splitting the list again gives the others back their own header. Only the first packet of each batch then gets the restored DSCP: about 6 % of a TCP download in a test with GRO on the WAN. Check with `ethtool -k wan | grep rx-gro-list`. `option disable_gro_list '1'` turns it off on each WAN device while dscp-restore is attached (ordinary GRO stays on), turns it off again on a recreated device, and turns it back on at stop where dscp-restore was the one to turn it off. It is off by default because it changes a device setting; measure the forwarding cost on your router.
+- **Fraglist GRO:** OpenWrt turns fraglist GRO (`rx-gro-list`) on for every device. With it on, the kernel joins forwarded download packets into a list behind the first one, the programs see only the first packet's header, and splitting the list again gives the others back their own header. Only the first packet of each batch then gets the restored DSCP: about 6 % of a TCP download in a test with GRO on the WAN. GRO runs on the device that receives the frames: the WAN device itself (Ethernet port, DSA port, WireGuard), the parent of a VLAN (`wan.35` → `wan`), or for PPPoE the Ethernet below it (OpenWrt merges PPPoE packets there), down through its VLAN too. Check that device with `ethtool -k <device> | grep rx-gro-list`. `option disable_gro_list '1'` turns it off on that device while dscp-restore is attached (ordinary GRO stays on), again after the WAN device is recreated, and turns it back on at stop where dscp-restore was the one to turn it off. The log names it: `eth1: rx-gro-list turned off for pppoe-wan`. It is off by default because it changes a device setting; measure the forwarding cost on your router.
 - dscp-restore only puts back what was set on upload. Set the upload DSCP yourself, with firewall rules, qosify or your applications.
 
 ### Migrating from a ctinfo setup
@@ -105,7 +105,7 @@ While a `ctinfo` filter is still on the device, it overwrites the restored DSCP.
 - IPv6 packets with extension headers, other than a single fragment header, are not matched.
 - Connections opened from the internet have nothing learnt until your side sends a packet with a non-zero DSCP. Until then they get DSCP 0, or keep their own with `wash_unmatched 0`.
 - When the map is full, the replies of evicted flows get DSCP 0 until their next upload packet.
-- With fraglist GRO on (OpenWrt's default) only the first packet of each GRO batch is restored; see `disable_gro_list` above. If the loader crashes while it has turned `rx-gro-list` off, the setting stays off until the next stop of a loader that turned it off, or a reboot.
+- With fraglist GRO on (OpenWrt's default) only the first packet of each GRO batch is restored; see `disable_gro_list` above. If the loader crashes while it has turned `rx-gro-list` off, the setting stays off until the next stop of a loader that turned it off, or a reboot. A WAN on a bridge (for example `br-wan`) is not followed to its ports, where GRO runs, so the option does not help there.
 
 ## Debugging
 

@@ -16,14 +16,19 @@
  * wash_unmatched off: its restore program, briefly attached next to a
  * running one, then rewrites nothing.
  *
- * With -g 1 it turns off fraglist GRO (rx-gro-list) on each device it
- * attaches to, and turns it back on at exit where it was the one to turn it
- * off. Fraglist GRO joins forwarded packets into a list behind the first; the
- * programs see only the first packet's header, and splitting the list again
- * gives the others back their own, so they keep the DSCP they arrived with.
- * OpenWrt turns fraglist GRO on for every device.
+ * With -g 1 it turns off fraglist GRO (rx-gro-list) where each attached
+ * device's packets are joined, and turns it back on at exit where it was the
+ * one to turn it off. Fraglist GRO joins forwarded packets into a list behind
+ * the first; the programs see only the first packet's header, and splitting
+ * the list again gives the others back their own, so they keep the DSCP they
+ * arrived with. OpenWrt turns fraglist GRO on for every device.
  *
- *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE...
+ * GRO runs on the device that receives the frames, and the kernel decides
+ * fraglist by that device's features: for a VLAN its parent device, for
+ * PPPoE the Ethernet below (OpenWrt's PPPoE GRO), given as DEVICE/LOWER since
+ * the kernel does not tell which Ethernet a PPP device runs on.
+ *
+ *   dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE[/LOWER]...
  */
 #include <bpf/libbpf.h>
 #include <errno.h>
@@ -56,22 +61,32 @@ struct attachment {
 	int reported_missing;
 	struct bpf_link *learn;
 	struct bpf_link *restore;
-	/* ifindex whose rx-gro-list this loader turned off; 0 for none */
-	unsigned int gro_list_ifindex;
+	/* The device DEVICE's packets arrive on (the Ethernet below PPPoE), or
+	 * NULL when they arrive on DEVICE itself. */
+	const char *lower;
 };
 
-/* -g: turn off rx-gro-list on attached devices */
+/* -g: turn off rx-gro-list where the attached devices' packets are joined */
 static int disable_gro_list;
+
+/* Devices whose rx-gro-list this loader turned off: name and ifindex. Each
+ * attachment has one such device at a time. */
+static struct {
+	char name[IF_NAMESIZE];
+	unsigned int ifindex;
+} turned_off[MAX_DEVICES];
 
 static void usage(void)
 {
 	fprintf(stderr,
-		"usage: dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE...\n"
+		"usage: dscp-restore [-c] [-o OBJECT] [-n MAX_FLOWS] [-w 0|1] [-g 0|1] DEVICE[/LOWER]...\n"
 		"  -c  check only: load, attach, detach, exit\n"
 		"  -o  BPF object (default " DEFAULT_OBJECT ")\n"
 		"  -n  flow map size, %d-%d (default %d)\n"
 		"  -w  1: unmatched download packets get DSCP 0 (default); 0: kept\n"
-		"  -g  1: turn off rx-gro-list on attached devices; 0: leave it (default)\n"
+		"  -g  1: turn off rx-gro-list where the devices' packets are joined; 0: leave it\n"
+		"      (default)\n"
+		"  LOWER: the device DEVICE's packets arrive on (the Ethernet below PPPoE)\n"
 		"  up to %d devices\n",
 		MIN_MAX_FLOWS, MAX_MAX_FLOWS, DSCP_DEFAULT_MAX_FLOWS, MAX_DEVICES);
 }
@@ -95,21 +110,45 @@ static int parse_number(const char *text, long min, long max, long *value)
 	return errno == 0 && end != text && *end == '\0' && *value >= min && *value <= max ? 0 : -1;
 }
 
-/* ARPHRD_* of the device, or -1. */
-static int device_type(const char *device)
+/* A number from the device's sysfs file (type, iflink), or -1. */
+static int sysfs_number(const char *device, const char *name)
 {
 	char path[64 + IF_NAMESIZE];
 	FILE *file;
-	int type;
+	int number;
 
-	snprintf(path, sizeof(path), "/sys/class/net/%s/type", device);
+	snprintf(path, sizeof(path), "/sys/class/net/%s/%s", device, name);
 	file = fopen(path, "r");
 	if (!file)
 		return -1;
-	if (fscanf(file, "%d", &type) != 1)
-		type = -1;
+	if (fscanf(file, "%d", &number) != 1)
+		number = -1;
 	fclose(file);
-	return type;
+	return number;
+}
+
+/* ARPHRD_* of the device, or -1. */
+static int device_type(const char *device)
+{
+	return sysfs_number(device, "type");
+}
+
+/* 1 when the device is a VLAN (802.1Q or 802.1ad). */
+static int is_vlan(const char *device)
+{
+	char path[64 + IF_NAMESIZE], line[64];
+	FILE *file;
+	int vlan = 0;
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/uevent", device);
+	file = fopen(path, "r");
+	if (!file)
+		return 0;
+	while (fgets(line, sizeof(line), file))
+		if (strcmp(line, "DEVTYPE=vlan\n") == 0)
+			vlan = 1;
+	fclose(file);
+	return vlan;
 }
 
 /* One SIOCETHTOOL request for the device. */
@@ -197,33 +236,73 @@ out:
 	return state;
 }
 
-/* With -g: rx-gro-list off on a newly attached device. */
-static void turn_off_gro_list(struct attachment *attachment)
+/*
+ * The device whose GRO joins the attachment's packets, into name: LOWER if
+ * given, else the device; then from a VLAN down to its parent, since a VLAN's
+ * frames are joined on the parent before the VLAN device sees them. 0, or -1
+ * when a device is gone.
+ */
+static int gro_device(const struct attachment *attachment, char name[IF_NAMESIZE])
+{
+	int depth, iflink;
+
+	snprintf(name, IF_NAMESIZE, "%s", attachment->lower ? attachment->lower : attachment->device);
+	for (depth = 0; depth < 4 && is_vlan(name); depth++) {
+		iflink = sysfs_number(name, "iflink");
+		if (iflink <= 0 || !if_indextoname((unsigned int)iflink, name))
+			return -1;
+	}
+	return if_nametoindex(name) ? 0 : -1;
+}
+
+/* With -g: rx-gro-list off for a newly attached device. A device below it
+ * that this loader turned off already stays recorded, so a PPPoE reconnect
+ * does not lose it. */
+static void turn_off_gro_list(const struct attachment *attachment)
 {
 	const char *device = attachment->device;
-	int before = gro_list(device, -1);
+	char name[IF_NAMESIZE], via[IF_NAMESIZE + 8] = "";
+	unsigned int ifindex;
+	int i, slot = -1, state;
 
-	if (before == 0)
-		return;
-	if (before < 0 || gro_list(device, 0) != 0) {
-		printf("%s: rx-gro-list cannot be turned off; DSCP is restored only on the "
-		       "first packet of each fraglist GRO batch\n", device);
+	if (gro_device(attachment, name) != 0) {
+		printf("%s: the device below is gone; rx-gro-list not changed\n", device);
 		return;
 	}
-	attachment->gro_list_ifindex = attachment->ifindex;
-	printf("%s: rx-gro-list turned off\n", device);
+	ifindex = if_nametoindex(name);
+	if (strcmp(name, device) != 0)
+		snprintf(via, sizeof(via), " for %s", device);
+	for (i = 0; i < MAX_DEVICES && slot < 0; i++)
+		if (strcmp(turned_off[i].name, name) == 0)
+			slot = i;
+	for (i = 0; i < MAX_DEVICES && slot < 0; i++)
+		if (!turned_off[i].name[0])
+			slot = i;
+	state = gro_list(name, -1);
+	if (state == 0)
+		return; /* off already: by this loader, or by the user (left off at exit) */
+	if (state < 0 || slot < 0 || gro_list(name, 0) != 0) {
+		printf("%s: rx-gro-list cannot be turned off%s; DSCP is restored only on the "
+		       "first packet of each fraglist GRO batch\n", name, via);
+		return;
+	}
+	snprintf(turned_off[slot].name, sizeof(turned_off[slot].name), "%s", name);
+	turned_off[slot].ifindex = ifindex;
+	printf("%s: rx-gro-list turned off%s\n", name, via);
 }
 
 /* At exit: back on where this loader turned it off, if the device is the same. */
-static void restore_gro_list(struct attachment *attachment)
+static void restore_gro_list(void)
 {
-	const char *device = attachment->device;
+	int i;
 
-	if (!attachment->gro_list_ifindex || if_nametoindex(device) != attachment->gro_list_ifindex)
-		return;
-	if (gro_list(device, 1) == 1)
-		printf("%s: rx-gro-list turned back on\n", device);
-	attachment->gro_list_ifindex = 0;
+	for (i = 0; i < MAX_DEVICES; i++) {
+		const char *name = turned_off[i].name;
+
+		if (name[0] && if_nametoindex(name) == turned_off[i].ifindex &&
+		    gro_list(name, 1) == 1)
+			printf("%s: rx-gro-list turned back on\n", name);
+	}
 }
 
 static int set_config(struct bpf_object *object, unsigned char wash_unmatched)
@@ -281,7 +360,6 @@ static int attach(struct bpf_object *object, struct attachment *attachment, unsi
 	attachment->ifindex = ifindex;
 	printf("attached to %s (%s)\n", device,
 		ethernet ? "ethernet" : "no link-layer header");
-	attachment->gro_list_ifindex = 0;
 	if (disable_gro_list)
 		turn_off_gro_list(attachment);
 	return 0;
@@ -449,6 +527,22 @@ int main(int argc, char **argv)
 		usage();
 		return 2;
 	}
+	for (i = 0; i < count; i++) {
+		const char *arg = argv[optind + i], *slash = strchr(arg, '/');
+
+		/* A device name cannot hold '/'. A copy, so ps still shows the
+		 * argument as given. */
+		if (slash == arg || (slash && !slash[1]) || !arg[0]) {
+			usage();
+			return 2;
+		}
+		attachments[i].device = slash ? strndup(arg, (size_t)(slash - arg)) : arg;
+		attachments[i].lower = slash ? slash + 1 : NULL;
+		if (!attachments[i].device) {
+			fprintf(stderr, "dscp-restore: out of memory\n");
+			return 1;
+		}
+	}
 
 	object = bpf_object__open_file(object_path, NULL);
 	if (!object) {
@@ -468,8 +562,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	for (i = 0; i < count; i++)
-		attachments[i].device = argv[optind + i];
 	/* Subscribed before the first scan, so no change in between is missed. */
 	if (!check_only) {
 		netlink = open_rtnetlink();
@@ -492,10 +584,9 @@ int main(int argc, char **argv)
 		close(netlink);
 	}
 
-	for (i = 0; i < count; i++) {
+	for (i = 0; i < count; i++)
 		detach(&attachments[i]);
-		restore_gro_list(&attachments[i]);
-	}
+	restore_gro_list();
 	bpf_object__close(object);
 	return 0;
 }
