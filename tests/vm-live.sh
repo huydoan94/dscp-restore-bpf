@@ -12,8 +12,9 @@
 #   vm-live.sh attach OBJ | detach | show          (by hand, with bpftool)
 #   vm-live.sh install DIR | uninstall | svc ACTION | cfg KEY VALUE | state
 #   vm-live.sh recreate-wan | wan2-add | wan2-del
+#   vm-live.sh pppoe-on | pppoe-off     (WAN becomes pppoe-drwan, and back)
 #   vm-live.sh flow 4|6 tcp|udp PORT     (download for 3 s, print counters)
-#   vm-live.sh sqm-on | sqm-off | sqm-restart | tins
+#   [SQMDEV=dev] vm-live.sh sqm-on | sqm-off | sqm-restart | tins
 #
 # install DIR copies a package's files (dscp-restore, dscp-restore.o and
 # dscp-restore.{init,config,hotplug}) to the paths the package uses.
@@ -23,6 +24,9 @@ C=dr-client P=dr-peer LAN=dlan0 WAN=dwan0 WAN2=dwan1
 C4=198.18.1.2 R4L=198.18.1.1 P4=198.18.2.2 R4W=198.18.2.1
 C6=2001:db8:1::2 R6L=2001:db8:1::1 P6=2001:db8:2::2 R6W=2001:db8:2::1
 PINS=/sys/fs/bpf/dscp-restore
+PPP=pppoe-drwan
+# SQM device: dwan0, or pppoe-drwan in PPPoE mode.
+SQMDEV=${SQMDEV:-$WAN}
 CX="ip netns exec $C" PX="ip netns exec $P"
 
 fail() { echo "FAIL: $*"; exit 1; }
@@ -136,7 +140,9 @@ teardown() {
 	detach > /dev/null 2>&1
 	uninstall > /dev/null 2>&1
 	wan2_del > /dev/null 2>&1
+	pppoe_off > /dev/null 2>&1
 	/usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1
+	/usr/lib/sqm/run.sh stop $PPP > /dev/null 2>&1
 	uci -q delete sqm.$WAN && uci commit sqm
 	for port in 5201 5202; do
 		[ -f /tmp/dr-iperf-$port.pid ] && kill "$(cat /tmp/dr-iperf-$port.pid)" 2> /dev/null
@@ -253,6 +259,76 @@ wan2_del() {
 	echo "wan2 deleted"
 }
 
+# PPP gives no global IPv6 here: put static addresses on both ends.
+ppp_ip6() {
+	pdev=$(ip -n $P -br link | awk '/^ppp/ { print $1; exit }')
+	ip -6 addr add $R6W/64 dev $PPP nodad
+	ip -n $P -6 addr add $P6/64 dev "$pdev" nodad
+	ip -n $P -6 route add default dev "$pdev"
+}
+
+# Switch drwan from static to PPPoE: pppoe-server in the peer namespace, netifd
+# proto pppoe on dwan0, so the WAN device becomes pppoe-drwan (no Ethernet
+# header).
+pppoe_on() {
+	ip -n $P addr flush dev eth0
+	ip -n $P -6 route flush dev eth0 2> /dev/null
+	printf 'noauth\nnodefaultroute\nlcp-echo-interval 0\n' > /tmp/dr-pppoe-options
+	$PX pppoe-server -I eth0 -k -N 1 -L $P4 -R $R4W -O /tmp/dr-pppoe-options ||
+		fail "pppoe-server"
+	uci batch << EOF
+delete network.drwan.ipaddr
+delete network.drwan.ip6addr
+set network.drwan.proto=pppoe
+set network.drwan.username=test
+set network.drwan.password=test
+set network.drwan.ipv6=0
+set network.drwan.defaultroute=0
+set network.drwan.peerdns=0
+EOF
+	uci commit network
+	uci add_list firewall.@zone[1].device=$PPP
+	uci commit firewall
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "PPPoE drwan did not come up"
+	fw4 reload > /dev/null 2>&1
+	ppp_ip6
+	paths || fail "no path client -> peer over PPPoE"
+	echo "pppoe on: $PPP type $(cat /sys/class/net/$PPP/type)"
+}
+
+pppoe_off() {
+	[ "$(uci -q get network.drwan.proto)" = pppoe ] || return 0
+	ifdown drwan
+	sleep 1
+	# shellcheck disable=SC2046 # one argument per pid
+	kill $(pidof pppoe-server) 2> /dev/null
+	# shellcheck disable=SC2046 # the peer's pppd (netifd's ended with ifdown)
+	kill $(pidof pppd) 2> /dev/null
+	uci batch << EOF
+delete network.drwan.username
+delete network.drwan.password
+delete network.drwan.ipv6
+delete network.drwan.defaultroute
+delete network.drwan.peerdns
+set network.drwan.proto=static
+set network.drwan.ipaddr=$R4W/24
+add_list network.drwan.ip6addr=$R6W/64
+EOF
+	uci commit network
+	uci -q del_list firewall.@zone[1].device=$PPP
+	uci commit firewall
+	rm -f /tmp/dr-pppoe-options
+	peer_side 2> /dev/null
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up"
+	fw4 reload > /dev/null 2>&1
+	paths || fail "no path client -> peer"
+	echo "pppoe off"
+}
+
 flow() {
 	fam=$1 proto=$2 port=$3
 	client_table
@@ -273,7 +349,7 @@ sqm_on() {
 	uci batch << EOF
 set sqm.$WAN=queue
 set sqm.$WAN.enabled=1
-set sqm.$WAN.interface=$WAN
+set sqm.$WAN.interface=$SQMDEV
 set sqm.$WAN.download=50000
 set sqm.$WAN.upload=50000
 set sqm.$WAN.qdisc=cake
@@ -289,14 +365,14 @@ set sqm.$WAN.eqdisc_opts='diffserv4 nat dual-srchost'
 set sqm.$WAN.linklayer=none
 EOF
 	uci commit sqm
-	/usr/lib/sqm/run.sh start $WAN > /dev/null 2>&1
-	tc qdisc show dev ifb4$WAN | grep -q cake || fail "sqm did not start"
-	echo "sqm on: $(tc qdisc show dev ifb4$WAN)"
+	/usr/lib/sqm/run.sh start $SQMDEV > /dev/null 2>&1
+	tc qdisc show dev ifb4$SQMDEV | grep -q cake || fail "sqm did not start"
+	echo "sqm on: $(tc qdisc show dev ifb4$SQMDEV)"
 }
 
 tins() {
 	# CAKE's per-tin packet counters on the download IFB (diffserv4 order).
-	tc -s qdisc show dev ifb4$WAN |
+	tc -s qdisc show dev ifb4$SQMDEV |
 		awk '$1 == "pkts" { print "tins pkts: bulk=" $2, "best_effort=" $3, "video=" $4, "voice=" $5 }'
 }
 
@@ -314,10 +390,12 @@ state) state ;;
 recreate-wan) recreate_wan ;;
 wan2-add) wan2_add ;;
 wan2-del) wan2_del ;;
+pppoe-on) pppoe_on ;;
+pppoe-off) pppoe_off ;;
 flow) flow "$2" "$3" "$4" ;;
 sqm-on) sqm_on ;;
-sqm-off) /usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1; echo "sqm off" ;;
-sqm-restart) /usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1; /usr/lib/sqm/run.sh start $WAN > /dev/null 2>&1; echo "sqm restarted" ;;
+sqm-off) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; echo "sqm off" ;;
+sqm-restart) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; /usr/lib/sqm/run.sh start $SQMDEV > /dev/null 2>&1; echo "sqm restarted" ;;
 tins) tins ;;
-*) sed -n '2,19p' "$0"; exit 2 ;;
+*) sed -n '2,20p' "$0"; exit 2 ;;
 esac
