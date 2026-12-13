@@ -13,6 +13,8 @@
 #   vm-live.sh install DIR | uninstall | svc ACTION | cfg KEY VALUE | state
 #   vm-live.sh recreate-wan | wan2-add | wan2-del
 #   vm-live.sh pppoe-on | pppoe-off     (WAN becomes pppoe-drwan, and back)
+#   vm-live.sh vlan-on | vlan-off       (drwan on VLAN 10 of dwan0: dwan0.10;
+#                                        before pppoe-on for PPPoE over a VLAN)
 #   vm-live.sh wg-on | wg-off | wg-recreate      (WAN becomes WireGuard drwg)
 #   vm-live.sh tun-on | tun-off | tun-recreate   (WAN becomes tun drtun, socat)
 #   vm-live.sh flow 4|6 tcp|udp PORT     (download for 3 s, print counters)
@@ -22,6 +24,9 @@
 # wg-on and tun-on move dwan0 to an underlay subnet and put the peer's test
 # addresses on a tunnel over it: WireGuard (netifd proto wireguard), or a tun
 # device that socat carries over UDP. Both devices have no link-layer header.
+#
+# vlan-on moves the peer's addresses (or its pppoe-server) to its eth0.10 and
+# drwan to dwan0.10, a VLAN netifd creates.
 #
 # install DIR copies a package's files (dscp-restore, dscp-restore.o and
 # dscp-restore.{init,config,hotplug}) to the paths the package uses.
@@ -36,6 +41,10 @@ WG=drwg TUN=drtun U4R=198.18.4.1 U4P=198.18.4.2
 # SQM device: dwan0, or pppoe-drwan in PPPoE mode.
 SQMDEV=${SQMDEV:-$WAN}
 CX="ip netns exec $C" PX="ip netns exec $P"
+VID=10
+# The peer's side of drwan: eth0, or eth0.10 in VLAN mode.
+PIF=eth0
+ip -n $P link show eth0.$VID > /dev/null 2>&1 && PIF=eth0.$VID
 
 fail() { echo "FAIL: $*"; exit 1; }
 
@@ -65,8 +74,9 @@ paths() {
 peer_side() {
 	ip -n $P link set lo up
 	ip -n $P link set eth0 up
-	ip -n $P addr add $P4/24 dev eth0
-	ip -n $P addr add $P6/64 dev eth0 nodad
+	ip -n $P link set $PIF up
+	ip -n $P addr add $P4/24 dev $PIF
+	ip -n $P addr add $P6/64 dev $PIF nodad
 	ip -n $P route add default via $R4W
 	ip -n $P -6 route add default via $R6W
 }
@@ -151,6 +161,7 @@ teardown() {
 	# must still finish.
 	(wan2_del) > /dev/null 2>&1
 	(pppoe_off) > /dev/null 2>&1
+	(vlan_off) > /dev/null 2>&1
 	(wg_off) > /dev/null 2>&1
 	(tun_off) > /dev/null 2>&1
 	/usr/lib/sqm/run.sh stop $WAN > /dev/null 2>&1
@@ -283,10 +294,10 @@ ppp_ip6() {
 # proto pppoe on dwan0, so the WAN device becomes pppoe-drwan (no Ethernet
 # header).
 pppoe_on() {
-	ip -n $P addr flush dev eth0
-	ip -n $P -6 route flush dev eth0 2> /dev/null
+	ip -n $P addr flush dev $PIF
+	ip -n $P -6 route flush dev $PIF 2> /dev/null
 	printf 'noauth\nnodefaultroute\nlcp-echo-interval 0\n' > /tmp/dr-pppoe-options
-	$PX pppoe-server -I eth0 -k -N 1 -L $P4 -R $R4W -O /tmp/dr-pppoe-options ||
+	$PX pppoe-server -I $PIF -k -N 1 -L $P4 -R $R4W -O /tmp/dr-pppoe-options ||
 		fail "pppoe-server"
 	uci batch << EOF
 delete network.drwan.ipaddr
@@ -339,6 +350,46 @@ EOF
 	fw4 reload > /dev/null 2>&1
 	paths || fail "no path client -> peer"
 	echo "pppoe off"
+}
+
+# drwan moves to VLAN $VID of dwan0, the peer's addresses to its eth0.$VID.
+vlan_on() {
+	[ "$(uci -q get network.drwan.proto)" = static ] || fail "vlan-on needs drwan static (pppoe-off first)"
+	ip -n $P addr flush dev eth0
+	# The IPv6 default route via the link-local stays without addresses.
+	ip -n $P -6 route flush dev eth0 2> /dev/null
+	ip -n $P link add link eth0 name eth0.$VID type vlan id $VID || fail "peer vlan"
+	PIF=eth0.$VID
+	peer_side 2> /dev/null
+	uci set network.drwan.device=$WAN.$VID
+	uci commit network
+	uci add_list firewall.@zone[1].device=$WAN.$VID
+	uci commit firewall
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up on $WAN.$VID"
+	fw4 reload > /dev/null 2>&1
+	paths || fail "no path client -> peer over VLAN $VID"
+	echo "vlan on: drwan on $(ubus call network.interface.drwan status | jsonfilter -e '@.l3_device')"
+}
+
+vlan_off() {
+	[ "$(uci -q get network.drwan.device)" = $WAN.$VID ] || return 0
+	[ "$(uci -q get network.drwan.proto)" = static ] || fail "vlan-off needs drwan static (pppoe-off first)"
+	ifdown drwan
+	ip -n $P link del eth0.$VID 2> /dev/null
+	PIF=eth0
+	peer_side 2> /dev/null
+	uci set network.drwan.device=$WAN
+	uci commit network
+	uci -q del_list firewall.@zone[1].device=$WAN.$VID
+	uci commit firewall
+	ubus call network reload
+	ifup drwan
+	wait_up drwan || fail "drwan did not come up"
+	fw4 reload > /dev/null 2>&1
+	paths || fail "no path client -> peer"
+	echo "vlan off"
 }
 
 # dwan0 carries a tunnel: drwan and the peer's eth0 move to 198.18.4.0/24, so
@@ -524,12 +575,14 @@ tun_recreate() {
 # applies to forwarded TCP.
 gro_on() {
 	ip netns exec $P ethtool -K eth0 tso off gso off > /dev/null 2>&1
+	ip netns exec $P ethtool -K $PIF tso off gso off > /dev/null 2>&1
 	ethtool -K $WAN gro on
 	gro_show
 }
 
 gro_off() {
 	ip netns exec $P ethtool -K eth0 tso on gso on > /dev/null 2>&1
+	ip netns exec $P ethtool -K $PIF tso on gso on > /dev/null 2>&1
 	ethtool -K $WAN gro off rx-gro-list on
 	gro_show
 }
@@ -604,6 +657,8 @@ wan2-add) wan2_add ;;
 wan2-del) wan2_del ;;
 pppoe-on) pppoe_on ;;
 pppoe-off) pppoe_off ;;
+vlan-on) vlan_on ;;
+vlan-off) vlan_off ;;
 wg-on) wg_on ;;
 wg-off) wg_off ;;
 wg-recreate) wg_recreate ;;
@@ -618,5 +673,5 @@ sqm-on) sqm_on ;;
 sqm-off) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; echo "sqm off" ;;
 sqm-restart) /usr/lib/sqm/run.sh stop $SQMDEV > /dev/null 2>&1; /usr/lib/sqm/run.sh start $SQMDEV > /dev/null 2>&1; echo "sqm restarted" ;;
 tins) tins ;;
-*) sed -n '2,27p' "$0"; exit 2 ;;
+*) sed -n '2,32p' "$0"; exit 2 ;;
 esac
