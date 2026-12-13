@@ -48,28 +48,25 @@ ip -n $P link show eth0.$VID > /dev/null 2>&1 && PIF=eth0.$VID
 
 fail() { echo "FAIL: $*"; exit 1; }
 
-# Up to 15 s for a netifd interface to be up.
-wait_up() {
-	i=0
-	while [ $i -lt 15 ]; do
-		ubus call network.interface."$1" status 2> /dev/null | grep -q '"up": true' && return 0
+# Up to $1 s for the command in the other arguments to succeed.
+retry() {
+	n=$1 i=0
+	shift
+	until "$@"; do
+		[ $i -lt $n ] || return 1
 		sleep 1
 		i=$((i + 1))
 	done
-	return 1
 }
 
-# Up to 15 s for IPv4 and IPv6 paths client -> peer (IPv6 waits for DAD).
-paths() {
-	i=0
-	while [ $i -lt 15 ]; do
-		$CX ping -c 1 -W 1 $P4 > /dev/null 2>&1 &&
-			$CX ping6 -c 1 -W 1 $P6 > /dev/null 2>&1 && return 0
-		sleep 1
-		i=$((i + 1))
-	done
-	return 1
+iface_up() { ubus call network.interface."$1" status 2> /dev/null | grep -q '"up": true'; }
+wait_up() { retry 15 iface_up "$1"; }
+
+# IPv4 and IPv6 paths client -> peer (IPv6 waits for DAD).
+path_ok() {
+	$CX ping -c 1 -W 1 $P4 > /dev/null 2>&1 && $CX ping6 -c 1 -W 1 $P6 > /dev/null 2>&1
 }
+paths() { retry 15 path_ok; }
 
 peer_side() {
 	ip -n $P link set lo up
@@ -398,9 +395,7 @@ underlay_on() {
 	ip -n $P addr flush dev eth0
 	ip -n $P addr add $U4P/24 dev eth0
 	uci -q delete network.drwan.ip6addr
-	uci batch << EOF
-set network.drwan.ipaddr=$U4R/24
-EOF
+	uci set network.drwan.ipaddr=$U4R/24
 	uci commit network
 	ubus call network reload
 	ifup drwan
@@ -506,23 +501,14 @@ tun_start() {
 	socat -b 2048 UDP-DATAGRAM:$U4P:5300,bind=$U4R:5300 \
 		TUN,tun-name=$TUN,iff-no-pi,iff-up < /dev/null > /tmp/dr-socat.log 2>&1 &
 	echo $! > /tmp/dr-socat.pid
-	i=0
-	while [ ! -e /sys/class/net/$TUN ] && [ $i -lt 10 ]; do
-		sleep 1
-		i=$((i + 1))
-	done
-	[ -e /sys/class/net/$TUN ] || { cat /tmp/dr-socat.log; fail "socat made no $TUN"; }
+	retry 10 [ -e /sys/class/net/$TUN ] || { cat /tmp/dr-socat.log; fail "socat made no $TUN"; }
 	ip link set $TUN mtu 1400
 }
 
 tun_stop() {
 	[ -f /tmp/dr-socat.pid ] && kill "$(cat /tmp/dr-socat.pid)" 2> /dev/null
 	rm -f /tmp/dr-socat.pid
-	i=0
-	while [ -e /sys/class/net/$TUN ] && [ $i -lt 10 ]; do
-		sleep 1
-		i=$((i + 1))
-	done
+	retry 10 [ ! -e /sys/class/net/$TUN ]
 }
 
 tun_on() {
@@ -530,11 +516,7 @@ tun_on() {
 	$PX socat -b 2048 UDP-DATAGRAM:$U4R:5300,bind=$U4P:5300 \
 		TUN,tun-name=prtun,iff-no-pi,iff-up < /dev/null > /tmp/dr-socat-peer.log 2>&1 &
 	echo $! > /tmp/dr-socat-peer.pid
-	i=0
-	while ! ip -n $P link show prtun > /dev/null 2>&1 && [ $i -lt 10 ]; do
-		sleep 1
-		i=$((i + 1))
-	done
+	retry 10 ip -n $P link show prtun > /dev/null 2>&1
 	ip -n $P link set prtun mtu 1400 || { cat /tmp/dr-socat-peer.log; fail "socat made no prtun"; }
 	peer_tunnel prtun
 	tun_start
@@ -574,15 +556,15 @@ tun_recreate() {
 # veth) and dwan0 joins them with GRO, so OpenWrt's default fraglist GRO
 # applies to forwarded TCP.
 gro_on() {
-	ip netns exec $P ethtool -K eth0 tso off gso off > /dev/null 2>&1
-	ip netns exec $P ethtool -K $PIF tso off gso off > /dev/null 2>&1
+	$PX ethtool -K eth0 tso off gso off > /dev/null 2>&1
+	$PX ethtool -K $PIF tso off gso off > /dev/null 2>&1
 	ethtool -K $WAN gro on
 	gro_show
 }
 
 gro_off() {
-	ip netns exec $P ethtool -K eth0 tso on gso on > /dev/null 2>&1
-	ip netns exec $P ethtool -K $PIF tso on gso on > /dev/null 2>&1
+	$PX ethtool -K eth0 tso on gso on > /dev/null 2>&1
+	$PX ethtool -K $PIF tso on gso on > /dev/null 2>&1
 	ethtool -K $WAN gro off rx-gro-list on
 	gro_show
 }
