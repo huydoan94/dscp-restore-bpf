@@ -17,7 +17,7 @@ behaviour and task list: [docs/design.md](docs/design.md).
 | `src/` | BPF program, `loader.c`, shared `dscp_config.h`, `Makefile` (package and dev builds) |
 | `files/` | init script, default UCI config, iface hotplug script |
 | `tests/` | `prog_cases.py` (case generator/checker), `vm-prog-run.sh` (runs on the VM), `vm-live.sh` (live test bed on the VM: namespaces, firewall and SQM changes; test VMs only) |
-| `tools/` | `build.sh` (object and loader with an SDK or built tree), `vm-prog-test.sh` (VM test run) |
+| `tools/` | `build.sh` (object and loader with an SDK or built tree), `vm-prog-test.sh` (VM test run), `check-apk.sh` (loader CPU and BPF byte order of a built apk; run after every package build) |
 | `build/` | generated output and logs (ignored) |
 
 ## Rules that always hold

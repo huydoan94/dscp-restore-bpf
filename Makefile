@@ -27,9 +27,11 @@ define Package/dscp-restore/conffiles
 /etc/config/dscp-restore
 endef
 
+# Sources only: a development build leaves outputs in src/, and copying them
+# would make the package ship that build instead of compiling its own.
 define Build/Prepare
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	$(CP) ./src/*.c ./src/*.h ./src/Makefile $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile
