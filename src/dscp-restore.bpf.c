@@ -34,6 +34,8 @@
 /* Ethernet + one VLAN tag + the largest IPv4 header (60 bytes); IPv6 with
  * a fragment header needs 66. */
 #define MAX_L4_OFF 78
+/* Ethernet + one VLAN tag. */
+#define MAX_L3_OFF 18
 #define DSCP_SHIFT 2
 #define ECN_MASK 0x03
 /* IPv6: version (4 bits), traffic class (8), flow label (20); DSCP is the
@@ -90,8 +92,13 @@ enum parse_result {
 	PARSE_IP, /* IP packet; pkt->has_ports says whether key is valid */
 };
 
+/*
+ * With reverse set (download packets) the key is written the other way
+ * round, as the upload packets of the flow see it, so it can be looked up
+ * as it is.
+ */
 static __always_inline enum parse_result
-parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
+parse(struct __sk_buff *skb, int has_eth, int reverse, struct packet *pkt)
 {
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
@@ -140,8 +147,8 @@ parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
 			return PARSE_IP;
 		l4_proto = iph->protocol;
 		pkt->key.family = AF_INET;
-		pkt->key.saddr[0] = iph->saddr;
-		pkt->key.daddr[0] = iph->daddr;
+		pkt->key.saddr[0] = reverse ? iph->daddr : iph->saddr;
+		pkt->key.daddr[0] = reverse ? iph->saddr : iph->daddr;
 		l4_off = off + ihl_len;
 	} else if (l3_proto == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr *ip6h = data + off;
@@ -154,8 +161,8 @@ parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
 		pkt->dscp = (word0 & IP6_DSCP_MASK) >> IP6_DSCP_SHIFT;
 		l4_proto = ip6h->nexthdr;
 		pkt->key.family = AF_INET6;
-		__builtin_memcpy(pkt->key.saddr, &ip6h->saddr, 16);
-		__builtin_memcpy(pkt->key.daddr, &ip6h->daddr, 16);
+		__builtin_memcpy(pkt->key.saddr, reverse ? &ip6h->daddr : &ip6h->saddr, 16);
+		__builtin_memcpy(pkt->key.daddr, reverse ? &ip6h->saddr : &ip6h->daddr, 16);
 		l4_off = off + sizeof(*ip6h);
 		/* A fragment header right after the fixed header: the first
 		 * fragment carries the ports, later ones do not. Any other
@@ -185,37 +192,45 @@ parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
 	if ((void *)(ports + 2) > data_end)
 		return PARSE_IP;
 	pkt->key.proto = l4_proto;
-	pkt->key.sport = ports[0];
-	pkt->key.dport = ports[1];
+	pkt->key.sport = ports[reverse];
+	pkt->key.dport = ports[!reverse];
 	pkt->has_ports = 1;
 	return PARSE_IP;
 }
 
-/* Set the packet's DSCP to @dscp, keeping ECN. Only called when it differs. */
-/* Rewrites through helpers, not direct packet stores: a direct store makes
+/*
+ * Set the packet's DSCP to @dscp, keeping ECN. Only called when it differs.
+ * Rewrites through helpers, not direct packet stores: a direct store makes
  * the verifier add a prologue that un-clones every packet the program sees
  * and drops it (TC_ACT_SHOT) when that fails. The helpers un-clone only
- * when they write, and fail without dropping. */
+ * when they write, and fail without dropping.
+ */
 static __always_inline void set_dscp(struct __sk_buff *skb,
 				     const struct packet *pkt, __u8 dscp)
 {
 	void *data = (void *)(long)skb->data;
 	void *data_end = (void *)(long)skb->data_end;
+	__u32 l3_off = pkt->l3_off;
 
+	/* Bounded for the verifier, which may not track it through the stack. */
+	if (l3_off > MAX_L3_OFF)
+		return;
 	if (pkt->is_ip6) {
-		__be16 *word0 = data + pkt->l3_off;
-		__u16 v;
-
+		__be16 *word0 = data + l3_off;
 		__be16 new_word;
+		__u16 v;
 
 		if ((void *)(word0 + 1) > data_end)
 			return;
 		v = bpf_ntohs(*word0);
 		v = (v & ~IP6_DSCP_MASK) | ((__u16)dscp << IP6_DSCP_SHIFT);
 		new_word = bpf_htons(v);
-		bpf_skb_store_bytes(skb, pkt->l3_off, &new_word, sizeof(new_word), 0);
+		/* No header checksum here: skb->csum (CHECKSUM_COMPLETE) is
+		 * updated instead, or the stack reports a checksum fault. */
+		bpf_skb_store_bytes(skb, l3_off, &new_word, sizeof(new_word),
+				    BPF_F_RECOMPUTE_CSUM);
 	} else {
-		struct iphdr *iph = data + pkt->l3_off;
+		struct iphdr *iph = data + l3_off;
 		__be16 old_word, new_word;
 		__u8 tos;
 
@@ -223,14 +238,15 @@ static __always_inline void set_dscp(struct __sk_buff *skb,
 			return;
 		tos = (dscp << DSCP_SHIFT) | (iph->tos & ECN_MASK);
 		/* The header checksum covers TOS as part of the first 16-bit
-		 * word (version/IHL, TOS). */
+		 * word (version/IHL, TOS). Changing both keeps the header's sum,
+		 * so skb->csum stays right. */
 		old_word = *(__be16 *)iph;
 		new_word = (old_word & ~bpf_htons(0xff)) | bpf_htons(tos);
-		if (bpf_skb_store_bytes(skb, pkt->l3_off + offsetof(struct iphdr, tos), &tos,
+		if (bpf_skb_store_bytes(skb, l3_off + offsetof(struct iphdr, tos), &tos,
 					sizeof(tos), 0) != 0)
 			return;
 		bpf_l3_csum_replace(skb,
-				    pkt->l3_off + offsetof(struct iphdr, check),
+				    l3_off + offsetof(struct iphdr, check),
 				    old_word, new_word, sizeof(new_word));
 	}
 }
@@ -240,7 +256,7 @@ static __always_inline int learn(struct __sk_buff *skb, int has_eth)
 	struct packet pkt = {};
 	__u8 *stored;
 
-	if (parse(skb, has_eth, &pkt) != PARSE_IP || !pkt.has_ports)
+	if (parse(skb, has_eth, 0, &pkt) != PARSE_IP || !pkt.has_ports)
 		return TCX_NEXT;
 
 	stored = bpf_map_lookup_elem(&dscp_flows, &pkt.key);
@@ -257,22 +273,15 @@ static __always_inline int learn(struct __sk_buff *skb, int has_eth)
 static __always_inline int restore(struct __sk_buff *skb, int has_eth)
 {
 	struct packet pkt = {};
-	struct flow_key rkey = {};
 	__u8 target = 0;
 	__u8 *stored;
 
-	if (parse(skb, has_eth, &pkt) != PARSE_IP)
+	/* The key comes out as the upload direction of this flow. */
+	if (parse(skb, has_eth, 1, &pkt) != PARSE_IP)
 		return TCX_NEXT;
 
 	if (pkt.has_ports) {
-		/* The upload direction of this flow. */
-		rkey.family = pkt.key.family;
-		rkey.proto = pkt.key.proto;
-		__builtin_memcpy(rkey.saddr, pkt.key.daddr, 16);
-		__builtin_memcpy(rkey.daddr, pkt.key.saddr, 16);
-		rkey.sport = pkt.key.dport;
-		rkey.dport = pkt.key.sport;
-		stored = bpf_map_lookup_elem(&dscp_flows, &rkey);
+		stored = bpf_map_lookup_elem(&dscp_flows, &pkt.key);
 		if (stored)
 			target = *stored;
 		else if (!config.wash_unmatched)
