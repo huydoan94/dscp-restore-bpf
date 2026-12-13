@@ -29,7 +29,10 @@
 #include "dscp_config.h"
 
 #define IP_FRAG_OFFSET_MASK 0x1fff
-/* Ethernet + one VLAN tag + the largest IPv4 header (60 bytes). */
+/* IPv6 fragment header: offset in the top 13 bits of frag_off. */
+#define IP6_FRAG_OFFSET_MASK 0xfff8
+/* Ethernet + one VLAN tag + the largest IPv4 header (60 bytes); IPv6 with
+ * a fragment header needs 66. */
 #define MAX_L4_OFF 78
 #define DSCP_SHIFT 2
 #define ECN_MASK 0x03
@@ -53,6 +56,13 @@ struct flow_key {
 struct vlan_hdr {
 	__be16 tci;
 	__be16 encapsulated_proto;
+};
+
+struct ip6_frag_hdr {
+	__u8 nexthdr;
+	__u8 reserved;
+	__be16 frag_off; /* offset (13 bits), 2 reserved, more-fragments */
+	__be32 identification;
 };
 
 #define AF_INET 2
@@ -142,12 +152,24 @@ parse(struct __sk_buff *skb, int has_eth, struct packet *pkt)
 		pkt->is_ip6 = 1;
 		word0 = bpf_ntohs(*(__be16 *)ip6h);
 		pkt->dscp = (word0 & IP6_DSCP_MASK) >> IP6_DSCP_SHIFT;
-		/* Fixed header only: extension headers count as no match. */
 		l4_proto = ip6h->nexthdr;
 		pkt->key.family = AF_INET6;
 		__builtin_memcpy(pkt->key.saddr, &ip6h->saddr, 16);
 		__builtin_memcpy(pkt->key.daddr, &ip6h->daddr, 16);
 		l4_off = off + sizeof(*ip6h);
+		/* A fragment header right after the fixed header: the first
+		 * fragment carries the ports, later ones do not. Any other
+		 * extension header counts as no match. */
+		if (l4_proto == IPPROTO_FRAGMENT) {
+			struct ip6_frag_hdr *fh = data + l4_off;
+
+			if ((void *)(fh + 1) > data_end)
+				return PARSE_IP;
+			if (fh->frag_off & bpf_htons(IP6_FRAG_OFFSET_MASK))
+				return PARSE_IP;
+			l4_proto = fh->nexthdr;
+			l4_off += sizeof(*fh);
+		}
 	} else {
 		return PARSE_NOT_IP;
 	}

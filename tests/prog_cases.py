@@ -67,6 +67,15 @@ def v6(tclass, src, dst, proto=TCP, sport=0, dport=0, flow=0x12345):
                        ip6(src), ip6(dst)) + payload
 
 
+def v6frag(tclass, src, dst, proto, sport, dport, offset, more=1):
+    """IPv6 with a fragment header; only offset 0 carries the L4 header."""
+    data = l4(proto, sport, dport) if offset == 0 else bytes(8)
+    frag = struct.pack("!BBHI", proto, 0, offset << 3 | more, 0x1234)
+    word = (6 << 28) | (tclass << 20) | 0x12345
+    return struct.pack("!IHBB16s16s", word, len(frag) + len(data), 44, 64,
+                       ip6(src), ip6(dst)) + frag + data
+
+
 def eth(l3, ethertype, vlan=None):
     if vlan is not None:
         return MAC + struct.pack("!HHH", 0x8100, vlan, ethertype) + l3
@@ -112,6 +121,7 @@ def key(family, proto, src, dst, sport, dport):
 EF4 = (AF_INET, TCP, WAN4, PEER4, 40000, 4200)
 UDP4 = (AF_INET, UDP, WAN4, PEER4, 40001, 443)
 CS6_6 = (AF_INET6, TCP, WAN6, PEER6, 40002, 22)
+UDP6 = (AF_INET6, UDP, WAN6, PEER6, 40004, 443)
 EF, CS6, CS4, CS1 = 46, 48, 32, 8
 
 
@@ -172,6 +182,23 @@ def cases():
     dump("map after change", {key(*EF4): 0, key(*CS6_6): CS6})
     p = down4(CS1, 0, EF4)
     run("restore after change -> 0", "dscp_restore", p, set_tos4(p, 0))
+
+    # IPv6 fragments: the first (offset 0) has the ports, later ones not.
+    up = lambda dscp, f, off: eth(v6frag(dscp << 2, f[2], f[3], f[1], f[4], f[5], off), 0x86DD)
+    down = lambda dscp, ecn, f, off: eth(
+        v6frag(dscp << 2 | ecn, f[3], f[2], f[1], f[5], f[4], off), 0x86DD)
+    run("learn EF udp6 first fragment", "dscp_learn", up(EF, UDP6, 0))
+    run("learn CS4 udp6 later fragment", "dscp_learn",
+        up(CS4, (AF_INET6, UDP, WAN6, PEER6, 40005, 443), 185))
+    dump("map after ipv6 fragments", {key(*EF4): 0, key(*CS6_6): CS6, key(*UDP6): EF})
+    p = down(CS1, 1, UDP6, 0)
+    run("restore EF udp6 first fragment", "dscp_restore", p, set_tc6(p, EF << 2 | 1))
+    p = down(CS1, 2, CS6_6, 0)
+    run("restore CS6 tcp6 first fragment", "dscp_restore", p, set_tc6(p, CS6 << 2 | 2))
+    p = down(CS1, 3, UDP6, 185)
+    run("restore udp6 later fragment -> 0", "dscp_restore", p, set_tc6(p, 3))
+    p = down(EF, 0, UDP6, 0)
+    run("restore udp6 first fragment already set", "dscp_restore", p)
     return c
 
 

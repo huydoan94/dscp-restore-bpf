@@ -75,14 +75,20 @@ struct flow_key {
 | Case | Upload (learn) | Download (restore) |
 | --- | --- | --- |
 | IPv4/IPv6 TCP, UDP | learn | restore |
+| first fragment (IPv4 offset 0; IPv6 fragment header with offset 0 right after the fixed header) | learn | restore |
 | one 802.1Q/802.1ad tag inline | skipped | skipped |
-| ICMP, other protocols, IPv4 non-first fragments, IPv6 extension headers | no learn | DSCP 0 |
+| ICMP, other protocols, later fragments, other IPv6 extension headers | no learn | DSCP 0 (kept with `wash_unmatched 0`) |
 | non-IP | untouched | untouched |
 
 - IPv4: IHL-aware; rewrite the top 6 bits of TOS, fix the header checksum with
   `bpf_l3_csum_replace` on the 16-bit word holding TOS.
-- IPv6: fixed header only; rewrite DSCP bits 6–11 of the first 16-bit word; no
-  checksum.
+- IPv6: fixed header, plus one fragment header directly after it; rewrite DSCP
+  bits 6–11 of the first 16-bit word; no checksum.
+- Fragments: tcx sees them one by one, before conntrack's defragmentation in
+  prerouting. The packet joined there takes the first fragment's DSCP, so a
+  fragmented download packet reaches the LAN with the restored DSCP. SQM's
+  IFB also sees the fragments separately: later fragments go to the tin of
+  DSCP 0 (or of the DSCP they arrived with).
 - No write when the packet already carries the target DSCP.
 
 ## Build
@@ -161,7 +167,7 @@ change, and remove the nftables chain that stores DSCP in the ct mark. With
 | --- | --- | --- |
 | 1 | BPF toolchain | object builds with an SDK's `llvm-bpf` and lists its sections ✔ (x86_64 snapshot and filogic 25.12 SDKs) |
 | 2 | `src/dscp-restore.bpf.c` | compiles with `-O2 -g -target bpf -Wall -Wextra -Werror` ✔ |
-| 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; programs load without verifier complaints ✔ (21/21, x86_64 snapshot VM, kernel 6.18; 6.12 not yet checked) |
+| 3 | `BPF_PROG_TEST_RUN` cases on the test VM (`tools/vm-prog-test.sh`) | all cases pass; programs load without verifier complaints ✔ (28/28, x86_64 snapshot VM, kernel 6.18; 6.12 not yet checked) |
 | 4 | Load by hand on the test VM, live NATed traffic (`tests/vm-live.sh`) | LAN side sees restored DSCP with and without SQM ✔ (v4/v6 TCP, v4 UDP; SQM tins; start order) |
 | 5 | Package: Makefile, loader, init, UCI config, hotplug | ✔ builds with `NO_DEPS=1` for x86_64 (snapshot) and filogic aarch64_cortex-a53 (25.12 tree, libbpf 1.6.2) (11.6 KB apk, 35 KB installed, depends `libbpf1`, `libc`); `apk add` on the VM, configure by UCI, traffic restored, `apk del` leaves nothing running |
 | 6 | Service lifecycle on the VM | ✔ UCI `wash_unmatched` and `max_flows`; crash → detached, then respawned; ifup and device recreation re-attach; SQM restart and service restart in any order; two WANs; stop leaves no program, map or link; start with WAN down, attach on ifup |
