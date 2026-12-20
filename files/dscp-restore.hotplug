@@ -24,4 +24,3 @@ if [ "$match" -eq 1 ]; then
 	logger -t dscp-restore -p daemon.info "$INTERFACE is up ($DEVICE)"
 	/etc/init.d/dscp-restore reload
 fi
-exit 0
